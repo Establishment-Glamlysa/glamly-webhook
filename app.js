@@ -5,7 +5,7 @@ const mysql        = require("mysql2/promise");
 const jwt          = require("jsonwebtoken");
 const cookieParser = require("cookie-parser");
 const crypto       = require("crypto");
- 
+
 // ---------------------------------------------------------------------------
 // Configuration — fail fast instead of falling back to insecure defaults.
 // GIFT_API_KEY protects /create-gift and /send-gift (generate a long random
@@ -17,7 +17,7 @@ if (missingEnv.length) {
   console.error("Missing required environment variables: " + missingEnv.join(", "));
   process.exit(1);
 }
- 
+
 const accountSid    = process.env.ACCOUNT_SID;
 const authToken     = process.env.AUTH_TOKEN;
 const client        = twilio(accountSid, authToken);
@@ -27,23 +27,36 @@ const DASH_PASS     = process.env.DASHBOARD_PASSWORD;
 const GIFT_API_KEY  = process.env.GIFT_API_KEY;
 const GIFT_BASE_URL = process.env.GIFT_BASE_URL || "https://gift.glamlysa.com";
 const IS_PROD       = process.env.NODE_ENV === "production";
+
 // Bot auto-reply switch: off unless BOT_ENABLED is explicitly "true"
 const BOT_ENABLED = process.env.BOT_ENABLED === "true";
- 
+
+// Auto-greeting: one welcome message when a new chat arrives.
+// Set AUTO_GREETING=false in Railway to turn it off.
+const AUTO_GREETING = process.env.AUTO_GREETING !== "false";
+const GREETING = {
+  ar: "أهلاً بك في قلاملي 💜\nوصلتنا رسالتك، وسيتواصل معك أحد موظفينا في أقرب وقت.",
+  en: "Welcome to Glamly 💜\nWe've received your message — one of our agents will contact you shortly."
+};
+
+// Public URL of this server, e.g. https://your-app.up.railway.app
+// Twilio must be able to fetch outgoing attachments from it.
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
+
 const app = express();
 // Required behind a reverse proxy (Railway/Heroku/etc.) so Twilio signature
 // validation and req.ip see the real request URL and client IP.
 app.set("trust proxy", 1);
 app.use(express.urlencoded({ extended: false }));
-app.use(express.json());
+app.use(express.json({ limit: "12mb" }));
 app.use(cookieParser());
- 
+
 // CORS: the dashboard is served from this same server, so cross-origin access
 // stays disabled unless you explicitly list origins in CORS_ORIGINS
 // (comma-separated). Non-browser clients (your mobile app) are unaffected.
 const corsOrigins = (process.env.CORS_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean);
 app.use(cors({ origin: corsOrigins.length ? corsOrigins : false }));
- 
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -55,26 +68,26 @@ function escapeHtml(value) {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 }
- 
+
 // Constant-time string comparison (hash first so lengths always match).
 function safeEqual(a, b) {
   const ha = crypto.createHash("sha256").update(String(a)).digest();
   const hb = crypto.createHash("sha256").update(String(b)).digest();
   return crypto.timingSafeEqual(ha, hb);
 }
- 
+
 // Accepts digits with optional +, spaces, dashes; returns bare digits or null.
 function cleanPhone(raw) {
   const p = String(raw || "").replace(/[\s\-+]/g, "");
   return /^\d{8,15}$/.test(p) ? p : null;
 }
- 
+
 // Cryptographically random 8-char code (Math.random is guessable and could
 // produce short codes).
 function makeGiftCode() {
   return crypto.randomBytes(4).toString("hex").toUpperCase();
 }
- 
+
 let db;
 async function connectDB() {
   try {
@@ -90,6 +103,7 @@ async function connectDB() {
         status VARCHAR(20) DEFAULT 'bot',
         lang VARCHAR(5) DEFAULT 'ar',
         assigned_to VARCHAR(100),
+        greeted_at DATETIME NULL,
         last_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
       )
@@ -118,6 +132,17 @@ async function connectDB() {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
       )
     `);
+    // Files the dashboard sends out (contracts, etc.). Stored in the database
+    // so they survive redeploys — Railway's filesystem does not.
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS attachments (
+        id VARCHAR(40) PRIMARY KEY,
+        filename VARCHAR(200) NOT NULL,
+        mime VARCHAR(100) NOT NULL,
+        data LONGBLOB NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
     // Lightweight migrations for databases created before these columns existed.
     const ensureColumn = async (table, ddl) => {
       try { await db.execute("ALTER TABLE " + table + " ADD COLUMN " + ddl); }
@@ -134,7 +159,7 @@ async function connectDB() {
   }
 }
 connectDB();
- 
+
 // ---------------------------------------------------------------------------
 // Auth middleware
 // ---------------------------------------------------------------------------
@@ -148,7 +173,7 @@ function requireAuth(req, res, next) {
     res.status(401).json({ error: "Invalid token" });
   }
 }
- 
+
 // API-key auth for server-to-server endpoints (gift sending). Your app's
 // backend must send: X-API-Key: <GIFT_API_KEY>
 function requireApiKey(req, res, next) {
@@ -158,7 +183,7 @@ function requireApiKey(req, res, next) {
   }
   next();
 }
- 
+
 // Simple in-memory rate limit for /login: 10 attempts per IP per 15 minutes.
 const loginAttempts = new Map();
 function loginLimiter(req, res, next) {
@@ -172,15 +197,10 @@ function loginLimiter(req, res, next) {
   }
   next();
 }
- 
+
 // ---------------------------------------------------------------------------
-// Bot FAQ — bilingual. The bot detects the customer's language per message
-// and replies in that language only ('ar' is the default).
-// Edit the answer texts below to match your real policies
-// (especially payment methods and refund timelines).
-// getBotReply always returns { reply, handoff }:
-//   reply   -> text sent back to the customer
-//   handoff -> true = also flag the conversation as 'pending' for an agent
+// Bot FAQ — bilingual. Only used when BOT_ENABLED=true. Currently the bot is
+// off and every chat goes straight to an agent.
 // ---------------------------------------------------------------------------
 const FAQ = {
   menu: {
@@ -207,7 +227,7 @@ const FAQ = {
     en: "Browse all services and prices in the Glamly app 💜\n\nglamlysa.com",
     ar: "تصفح جميع الخدمات والأسعار في تطبيق Glamly 💜\n\nglamlysa.com"
   },
-  payment: { // EDIT: confirm these match what you actually accept
+  payment: {
     en: "You can pay securely in the Glamly app using mada, Visa/Mastercard, or Apple Pay.",
     ar: "يمكنك الدفع بأمان في تطبيق Glamly عبر مدى أو فيزا/ماستركارد أو Apple Pay."
   },
@@ -228,20 +248,20 @@ const FAQ = {
     ar: "عذراً، لم أفهم رسالتك — سيتواصل معك أحد الموظفين قريباً.\n\nيمكنك أيضاً اختيار أحد الخيارات:\n\n"
   }
 };
- 
+
 // 'ar' if the message contains Arabic script, 'en' if it contains Latin
 // letters, null if neither (e.g. "1") — caller falls back to the stored lang.
 function detectLang(text) {
-  if (/[؀-ۿ]/.test(text)) return "ar";
+  if (/[\u0600-\u06FF]/.test(text)) return "ar";
   if (/[a-z]/i.test(text)) return "en";
   return null;
 }
- 
+
 function getBotReply(message, lang) {
   const t = key => FAQ[key][lang] || FAQ[key].ar;
   const msg = message.toLowerCase().trim();
   const has = (...words) => words.some(w => msg.includes(w));
- 
+
   // 7 - Agent (checked first so "agent" requests always win)
   if (msg === "7" || has("agent", "human", "support", "staff", "موظف", "مساعدة", "خدمة العملاء"))
     return { reply: t("agent"), handoff: true };
@@ -272,7 +292,7 @@ function getBotReply(message, lang) {
   // Fallback: didn't understand -> menu in their language AND flag an agent
   return { reply: t("fallback") + t("menu"), handoff: true };
 }
- 
+
 // ---------------------------------------------------------------------------
 // Twilio webhook — signature validated so only Twilio can call it.
 // Set env var TWILIO_VALIDATE=false to temporarily skip signature validation
@@ -289,13 +309,14 @@ app.post("/webhook", (req, res, next) => {
   if (from === fromNumber) {
     return res.type("text/xml").send("<Response></Response>");
   }
+
   const message = (req.body.Body || "").trim();
   // Media messages (images, voice notes): store the first attachment's URL
   // so the dashboard can display it via the /media proxy.
   const numMedia  = Number(req.body.NumMedia) || 0;
   const mediaUrl  = numMedia > 0 ? (req.body.MediaUrl0 || null) : null;
   const mediaType = numMedia > 0 ? (req.body.MediaContentType0 || null) : null;
- 
+
   try {
     if (from && (message || mediaUrl)) {
       await db.execute(
@@ -306,37 +327,29 @@ app.post("/webhook", (req, res, next) => {
         "INSERT INTO messages (phone, sender, message, media_url, media_type) VALUES (?, 'customer', ?, ?, ?)",
         [from, message, mediaUrl, mediaType]
       );
- 
+
       const [existing] = await db.execute(
         "SELECT status, lang FROM conversations WHERE phone = ?",
         [from]
       );
       const currentStatus = existing.length ? existing[0].status : "bot";
- 
+
       // Detect and remember the customer's language ('ar' default).
       const detected = detectLang(message);
       const lang = detected || (existing.length && existing[0].lang) || "ar";
       if (detected && existing.length && existing[0].lang !== detected) {
         await db.execute("UPDATE conversations SET lang = ? WHERE phone = ?", [detected, from]);
       }
- 
-      // If an agent is already handling this chat (or it's waiting for one),
-      // the bot stays quiet — the message is just stored and re-flagged.
-            if (!BOT_ENABLED || currentStatus === "agent" || currentStatus === "pending")  {
+
+      if (!BOT_ENABLED || currentStatus === "agent" || currentStatus === "pending") {
         await db.execute(
           "UPDATE conversations SET status = 'pending' WHERE phone = ?",
           [from]
         );
-             // Auto-greeting: one welcome message when a new chat arrives.
-// Set AUTO_GREETING=false in Railway to turn it off.
-const AUTO_GREETING = process.env.AUTO_GREETING !== "false";
-const GREETING = {
-  ar: "أهلاً بك في قلاملي 💜\nوصلتنا رسالتك، وسيتواصل معك أحد موظفينا في أقرب وقت.",
-  en: "Welcome to Glamly 💜\nWe've received your message — one of our agents will contact you shortly."
-};
-                        if (currentStatus !== "pending") notifyAgents(from, message || "[media]");
-                  // Claim the greeting atomically — the database itself guarantees
-        // one send per number, no matter how many messages arrive.
+        if (currentStatus !== "pending") notifyAgents(from, message || "[media]");
+
+        // Claim the greeting atomically — the database itself guarantees one
+        // send per number, however many messages arrive at once.
         let mayGreet = false;
         if (AUTO_GREETING && currentStatus !== "agent") {
           const [claim] = await db.execute(
@@ -346,7 +359,7 @@ const GREETING = {
           mayGreet = claim.affectedRows === 1;
         }
         if (mayGreet) {
-          const greeting = detectLang(message) === "en" ? GREETING.en : GREETING.ar;
+          const greeting = detected === "en" ? GREETING.en : GREETING.ar;
           await db.execute(
             "INSERT INTO messages (phone, sender, message) VALUES (?, 'bot', ?)",
             [from, greeting]
@@ -368,8 +381,6 @@ const GREETING = {
           [bot.handoff ? "pending" : "bot", from]
         );
         if (bot.handoff) notifyAgents(from, message || "[media]");
-        // Awaited so send failures are logged instead of becoming
-        // unhandled promise rejections.
         try {
           await client.messages.create({ from: fromNumber, to: from, body: bot.reply });
         } catch (sendErr) {
@@ -384,7 +395,7 @@ const GREETING = {
   // Twilio expects TwiML; an empty <Response> means "no additional reply".
   res.type("text/xml").send("<Response></Response>");
 });
- 
+
 // ---------------------------------------------------------------------------
 // Dashboard auth
 // ---------------------------------------------------------------------------
@@ -405,12 +416,12 @@ app.post("/login", loginLimiter, (req, res) => {
   });
   res.json({ success: true, token });
 });
- 
+
 app.post("/logout", (req, res) => {
   res.clearCookie("token");
   res.json({ success: true });
 });
- 
+
 // ---------------------------------------------------------------------------
 // Real-time updates (SSE): the dashboard listens on /events and reloads
 // whenever broadcast() is called after a message or status change.
@@ -436,18 +447,19 @@ app.get("/events", requireAuth, (req, res) => {
   }, 25000);
   req.on("close", () => { clearInterval(ping); sseClients.delete(res); });
 });
- 
+
 // Optional WhatsApp alert to agents when a chat needs a human.
-// Set AGENT_ALERT_NUMBERS to comma-separated numbers, e.g. "9665xxxxxxxx,9665yyyyyyyy".
-// Note: WhatsApp only delivers these if the agent messaged the business number
-// within the last 24h — the dashboard sound/notification always works.
+// Set AGENT_ALERT_NUMBERS to comma-separated numbers, e.g. "9665xxxxxxxx".
+// NEVER put the business number itself in this list.
 async function notifyAgents(from, preview) {
   const numbers = (process.env.AGENT_ALERT_NUMBERS || "").split(",").map(s => s.trim()).filter(Boolean);
   for (const n of numbers) {
+    const target = "whatsapp:+" + n.replace(/^\+/, "");
+    if (target === fromNumber) continue; // never alert ourselves — causes loops
     try {
       await client.messages.create({
         from: fromNumber,
-        to: "whatsapp:+" + n.replace(/^\+/, ""),
+        to: target,
         body: "Glamly: new chat waiting for an agent\n" + from.replace("whatsapp:", "") + ": " + String(preview).substring(0, 100)
       });
     } catch (e) {
@@ -455,7 +467,7 @@ async function notifyAgents(from, preview) {
     }
   }
 }
- 
+
 // ---------------------------------------------------------------------------
 // Conversations — two fixed queries instead of one query per conversation.
 // ---------------------------------------------------------------------------
@@ -490,19 +502,67 @@ app.get("/conversations", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to load conversations" });
   }
 });
- 
-app.post("/reply", requireAuth, async (req, res) => {
-  const { to, message } = req.body;
-  const phone = cleanPhone(to);
-  if (!phone || !message || !String(message).trim()) {
-    return res.status(400).json({ error: "Invalid phone number or empty message" });
+
+// ---------------------------------------------------------------------------
+// Outgoing attachments (contracts, etc.)
+// ---------------------------------------------------------------------------
+const ALLOWED_UPLOAD_TYPES = [
+  "application/pdf", "image/jpeg", "image/png",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+];
+
+app.post("/upload", requireAuth, async (req, res) => {
+  const { filename, mime, dataBase64 } = req.body || {};
+  if (!filename || !mime || !dataBase64) return res.status(400).json({ error: "Missing file data" });
+  if (!ALLOWED_UPLOAD_TYPES.includes(mime)) return res.status(400).json({ error: "Unsupported file type (PDF, Word, JPG, PNG only)" });
+  const buf = Buffer.from(dataBase64, "base64");
+  if (!buf.length || buf.length > 4 * 1024 * 1024) return res.status(400).json({ error: "File must be under 4MB" });
+  const safeName = String(filename).replace(/[^\w.\-]/g, "_").slice(-100);
+  const id = crypto.randomBytes(16).toString("hex");
+  try {
+    await db.execute("INSERT INTO attachments (id, filename, mime, data) VALUES (?, ?, ?, ?)", [id, safeName, mime, buf]);
+    res.json({ success: true, id: id, filename: safeName });
+  } catch (err) {
+    console.error("Upload error:", err.message);
+    res.status(500).json({ error: "Failed to store file" });
   }
+});
+
+// Public on purpose — Twilio fetches this with no credentials. The 32-char
+// random id is what keeps it private.
+app.get("/file/:id", async (req, res) => {
+  const id = String(req.params.id || "");
+  if (!/^[a-f0-9]{32}$/.test(id)) return res.status(404).send("Not found");
+  try {
+    const [rows] = await db.execute("SELECT filename, mime, data FROM attachments WHERE id = ?", [id]);
+    if (!rows.length) return res.status(404).send("Not found");
+    res.set("Content-Type", rows[0].mime);
+    res.set("Content-Disposition", "inline; filename=\"" + rows[0].filename + "\"");
+    res.send(rows[0].data);
+  } catch (err) {
+    console.error("File serve error:", err.message);
+    res.status(500).send("Error");
+  }
+});
+
+app.post("/reply", requireAuth, async (req, res) => {
+  const { to, message, mediaId } = req.body;
+  const phone = cleanPhone(to);
+  const text = String(message || "").trim();
+  if (!phone) return res.status(400).json({ error: "Invalid phone number" });
+  if (!text && !mediaId) return res.status(400).json({ error: "Empty message" });
+  if (mediaId && !/^[a-f0-9]{32}$/.test(String(mediaId))) return res.status(400).json({ error: "Invalid attachment" });
+  if (mediaId && !PUBLIC_BASE_URL) return res.status(500).json({ error: "PUBLIC_BASE_URL is not set — attachments cannot be sent" });
   const fullNumber = "whatsapp:+" + phone;
   try {
-    await client.messages.create({ from: fromNumber, to: fullNumber, body: String(message).trim() });
+    const payload = { from: fromNumber, to: fullNumber };
+    if (text) payload.body = text;
+    if (mediaId) payload.mediaUrl = [PUBLIC_BASE_URL + "/file/" + mediaId];
+    await client.messages.create(payload);
     await db.execute(
       "INSERT INTO messages (phone, sender, message) VALUES (?, 'agent', ?)",
-      [fullNumber, String(message).trim()]
+      [fullNumber, (mediaId ? "📎 [file] " : "") + text]
     );
     // Replying keeps the conversation active ('agent'); agents mark it
     // resolved explicitly via the dashboard button.
@@ -522,10 +582,8 @@ app.post("/reply", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to send message" });
   }
 });
- 
+
 // Send a pre-approved template when the 24h WhatsApp window has closed.
-// Create a re-engagement template in Twilio (Content Editor), get it approved
-// for WhatsApp, then set SUPPORT_TEMPLATE_SID_EN / SUPPORT_TEMPLATE_SID_AR.
 app.post("/send-template", requireAuth, async (req, res) => {
   const { to, language } = req.body;
   const phone = cleanPhone(to);
@@ -550,7 +608,7 @@ app.post("/send-template", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to send template" });
   }
 });
- 
+
 // Proxy Twilio media — Twilio media URLs require account auth, so the
 // dashboard can't load them directly.
 app.get("/media/:id", requireAuth, async (req, res) => {
@@ -572,7 +630,7 @@ app.get("/media/:id", requireAuth, async (req, res) => {
     res.status(500).send("Error loading media");
   }
 });
- 
+
 const VALID_STATUSES = ["bot", "pending", "agent", "resolved"];
 app.post("/status", requireAuth, async (req, res) => {
   const { number, status } = req.body;
@@ -588,7 +646,7 @@ app.post("/status", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Failed to update status" });
   }
 });
- 
+
 app.get("/booking/:id", requireAuth, async (req, res) => {
   res.json({
     id:       req.params.id,
@@ -598,7 +656,7 @@ app.get("/booking/:id", requireAuth, async (req, res) => {
     status:   "pending"
   });
 });
- 
+
 // ---------------------------------------------------------------------------
 // Gifts — both endpoints require the API key so strangers can't send
 // WhatsApp messages on your Twilio account.
@@ -614,7 +672,7 @@ function validateGiftInput(body) {
   if (!salonName || salonName.length > 200)     return { error: "Invalid salon name" };
   return { senderName, serviceName, salonName, phone };
 }
- 
+
 app.post("/send-gift", requireApiKey, async (req, res) => {
   const input = validateGiftInput(req.body);
   if (input.error) return res.status(400).json({ error: input.error });
@@ -633,7 +691,7 @@ app.post("/send-gift", requireApiKey, async (req, res) => {
     res.status(500).json({ error: "Failed to send gift message" });
   }
 });
- 
+
 app.post("/create-gift", requireApiKey, async (req, res) => {
   const input = validateGiftInput(req.body);
   if (input.error) return res.status(400).json({ error: input.error });
@@ -655,19 +713,19 @@ app.post("/create-gift", requireApiKey, async (req, res) => {
       }
     }
     if (!giftCode) throw new Error("Could not generate a unique gift code");
- 
+
     // The link points at this gift's personal page.
     const giftLink = GIFT_BASE_URL + "/gift/" + giftCode;
- 
+
     await client.messages.create({
       from:             fromNumber,
       to:               "whatsapp:+" + input.phone,
       contentSid:       templateSid,
-contentVariables: JSON.stringify({
+      contentVariables: JSON.stringify({
         "1": input.senderName,
         "2": input.serviceName,
         "3": input.salonName,
-        "4": GIFT_BASE_URL + "/gift/" + giftCode
+        "4": giftLink
       })
     });
     res.json({ success: true, giftCode: giftCode, giftLink: giftLink });
@@ -676,7 +734,7 @@ contentVariables: JSON.stringify({
     res.status(500).json({ error: "Failed to create gift" });
   }
 });
- 
+
 // Generic landing page (no code) — deep-links into the app or shows store links.
 app.get("/gift", (req, res) => {
   const appleUrl  = process.env.APPLE_STORE_URL || "https://apps.apple.com";
@@ -726,25 +784,25 @@ app.get("/gift", (req, res) => {
   lines.push("var appOpened = false;");
   lines.push("window.addEventListener('blur', function(){ appOpened = true; });");
   lines.push("document.addEventListener('visibilitychange', function(){ if(document.hidden) appOpened = true; });");
- lines.push("var code = new URLSearchParams(window.location.search).get('code');");
-lines.push("if(code){");
-lines.push("  window.location.href = 'glamly://gift/' + code;");
-lines.push("  setTimeout(function(){");
-lines.push("    if(!appOpened){");
-lines.push("      document.getElementById('loading').classList.add('hidden');");
-lines.push("      document.getElementById('fallback').classList.remove('hidden');");
-lines.push("    }");
-lines.push("  }, 1500);");
-lines.push("} else {");
-lines.push("  document.getElementById('loading').classList.add('hidden');");
-lines.push("  document.getElementById('fallback').classList.remove('hidden');");
-lines.push("}");
+  lines.push("var code = new URLSearchParams(window.location.search).get('code');");
+  lines.push("if(code){");
+  lines.push("  window.location.href = 'glamly://gift/' + code;");
+  lines.push("  setTimeout(function(){");
+  lines.push("    if(!appOpened){");
+  lines.push("      document.getElementById('loading').classList.add('hidden');");
+  lines.push("      document.getElementById('fallback').classList.remove('hidden');");
+  lines.push("    }");
+  lines.push("  }, 1500);");
+  lines.push("} else {");
+  lines.push("  document.getElementById('loading').classList.add('hidden');");
+  lines.push("  document.getElementById('fallback').classList.remove('hidden');");
+  lines.push("}");
   lines.push("</script>");
   lines.push("</body>");
   lines.push("</html>");
   res.send(lines.join("\n"));
 });
- 
+
 app.get("/gift/:code", async (req, res) => {
   const code = String(req.params.code || "");
   if (!/^[A-Za-z0-9]{4,20}$/.test(code)) {
@@ -833,7 +891,7 @@ app.get("/gift/:code", async (req, res) => {
     res.status(500).send("Error loading gift");
   }
 });
- 
+
 // ---------------------------------------------------------------------------
 // Dashboard
 // ---------------------------------------------------------------------------
@@ -914,6 +972,7 @@ app.get("/dashboard", (req, res) => {
     ".qr{padding:5px 12px;border-radius:14px;font-size:11px;border:1px solid #ddd;background:white;color:#555;cursor:pointer;white-space:nowrap}",
     ".reply-box{padding:10px 14px;border-top:1px solid #eee;display:flex;gap:8px;align-items:center;background:white;flex-shrink:0}",
     ".reply-box textarea{flex:1;padding:8px 14px;border:1px solid #ddd;border-radius:10px;font-size:13px;background:#fafafa;color:#333;outline:none;resize:none;height:40px;font-family:sans-serif}",
+    ".attach-label{font-size:11px;color:#1D9E75;max-width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}",
     ".send-btn{padding:8px 18px;background:#2D1B6E;color:#E8DEFF;border:none;border-radius:10px;font-size:13px;cursor:pointer}",
     ".empty-state{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#aaa;gap:8px}",
     "</style>",
@@ -969,6 +1028,7 @@ app.get("/dashboard", (req, res) => {
     "var currentLang='en';",
     "var authToken=localStorage.getItem('glamly_token')||'';",
     "var drafts={}; // unsent reply text per conversation, survives re-renders",
+    "var pendingAttachment=null; // file uploaded but not yet sent",
     "var lastPendingCount=-1;",
     "var eventSource=null;",
     "",
@@ -1110,6 +1170,8 @@ app.get("/dashboard", (req, res) => {
     "  var prevInput=document.getElementById('replyInput');",
     "  if(prevInput && activeNumber) drafts[activeNumber]=prevInput.value;",
     "  var keepFocus=prevInput && document.activeElement===prevInput && activeNumber===number;",
+    "  var switchingChat=(activeNumber!==number);",
+    "  if(switchingChat) pendingAttachment=null;",
     "  activeNumber=number;",
     "  var data=conversations[number];",
     "  var num=number.replace('whatsapp:+','');",
@@ -1142,7 +1204,14 @@ app.get("/dashboard", (req, res) => {
     "    '<div class=\"ch-actions\"><button class=\"act-btn\" onclick=\"lookupBooking()\">Booking lookup</button><button class=\"act-btn success\" onclick=\"markResolved(\\''+esc(number)+'\\')\">Mark resolved</button></div></div>'+",
     "    '<div class=\"messages\" id=\"messages\">'+msgsHtml+'</div>'+",
     "    '<div class=\"quick-replies\"><div class=\"qr-label\">Quick replies:</div>'+qrHtml+'</div>'+",
-    "    '<div class=\"reply-box\"><textarea id=\"replyInput\" placeholder=\"Type your reply...\" onkeydown=\"if(event.key===\\'Enter\\' && !event.shiftKey){event.preventDefault();sendReply();}\"></textarea><button class=\"act-btn\" onclick=\"sendTemplate()\" title=\"Use when the 24h WhatsApp window has closed\">Template</button><button class=\"send-btn\" onclick=\"sendReply()\">Send</button></div>';",
+    "    '<div class=\"reply-box\">'+",
+    "      '<input type=\"file\" id=\"fileInput\" style=\"display:none\" accept=\".pdf,.doc,.docx,.jpg,.jpeg,.png\" onchange=\"onFilePicked()\">'+",
+    "      '<button class=\"act-btn\" onclick=\"pickFile()\" title=\"Attach a file\">📎</button>'+",
+    "      '<span class=\"attach-label\" id=\"attachLabel\"></span>'+",
+    "      '<textarea id=\"replyInput\" placeholder=\"Type your reply...\" onkeydown=\"if(event.key===\\'Enter\\' && !event.shiftKey){event.preventDefault();sendReply();}\"></textarea>'+",
+    "      '<button class=\"act-btn\" onclick=\"sendTemplate()\" title=\"Use when the 24h WhatsApp window has closed\">Template</button>'+",
+    "      '<button class=\"send-btn\" onclick=\"sendReply()\">Send</button>'+",
+    "    '</div>';",
     "",
     "  // Restore the draft (and cursor) after the re-render",
     "  var newInput=document.getElementById('replyInput');",
@@ -1150,8 +1219,44 @@ app.get("/dashboard", (req, res) => {
     "    newInput.value=drafts[number]||'';",
     "    if(keepFocus){ newInput.focus(); newInput.selectionStart=newInput.selectionEnd=newInput.value.length; }",
     "  }",
+    "  var lbl=document.getElementById('attachLabel');",
+    "  if(lbl && pendingAttachment) lbl.textContent='📎 '+pendingAttachment.filename;",
     "  document.getElementById('messages').scrollTop=99999;",
     "  renderList();",
+    "}",
+    "",
+    "function pickFile(){",
+    "  var el=document.getElementById('fileInput');",
+    "  if(el) el.click();",
+    "}",
+    "",
+    "// Upload immediately on pick, then remember the id until Send is pressed.",
+    "function onFilePicked(){",
+    "  var el=document.getElementById('fileInput');",
+    "  var f=el.files[0];",
+    "  if(!f) return;",
+    "  if(f.size>4*1024*1024){ alert('File must be under 4MB'); el.value=''; return; }",
+    "  var lbl=document.getElementById('attachLabel');",
+    "  if(lbl) lbl.textContent='Uploading...';",
+    "  var r=new FileReader();",
+    "  r.onload=function(){",
+    "    var b64=String(r.result).split(',')[1];",
+    "    fetch('/upload',{method:'POST',headers:authHeaders(),body:JSON.stringify({filename:f.name,mime:f.type,dataBase64:b64})})",
+    "      .then(function(res){ return res.json(); })",
+    "      .then(function(d){",
+    "        var l=document.getElementById('attachLabel');",
+    "        if(d.error){ alert(d.error); if(l) l.textContent=''; return; }",
+    "        pendingAttachment={id:d.id,filename:d.filename};",
+    "        if(l) l.textContent='📎 '+d.filename;",
+    "      })",
+    "      .catch(function(){",
+    "        alert('Upload failed');",
+    "        var l=document.getElementById('attachLabel');",
+    "        if(l) l.textContent='';",
+    "      });",
+    "    el.value='';",
+    "  };",
+    "  r.readAsDataURL(f);",
     "}",
     "",
     "function setReply(text){",
@@ -1162,22 +1267,35 @@ app.get("/dashboard", (req, res) => {
     "function sendReply(){",
     "  var input=document.getElementById('replyInput');",
     "  var message=input.value.trim();",
-    "  if(!message || !activeNumber) return;",
+    "  if((!message && !pendingAttachment) || !activeNumber) return;",
+    "  var att=pendingAttachment;",
+    "  pendingAttachment=null;",
+    "  var lbl=document.getElementById('attachLabel');",
+    "  if(lbl) lbl.textContent='';",
     "  input.value='';",
     "  drafts[activeNumber]='';",
-    "  fetch('/reply',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:activeNumber.replace('whatsapp:+',''),message:message})})",
+    "  fetch('/reply',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:activeNumber.replace('whatsapp:+',''),message:message,mediaId:att?att.id:null})})",
     "    .then(function(res){ return res.json(); })",
     "    .then(function(data){",
     "      if(data && data.error){",
     "        alert(data.error);",
     "        drafts[activeNumber]=message;",
+    "        pendingAttachment=att;",
     "        var inp=document.getElementById('replyInput');",
     "        if(inp) inp.value=message; // restore so the agent doesn't lose the draft",
+    "        var l2=document.getElementById('attachLabel');",
+    "        if(l2 && att) l2.textContent='📎 '+att.filename;",
     "        return;",
     "      }",
     "      return loadConversations().then(function(){ openConversation(activeNumber); });",
     "    })",
-    "    .catch(function(){ alert('Failed to send message'); drafts[activeNumber]=message; var inp=document.getElementById('replyInput'); if(inp) inp.value=message; });",
+    "    .catch(function(){",
+    "      alert('Failed to send message');",
+    "      drafts[activeNumber]=message;",
+    "      pendingAttachment=att;",
+    "      var inp=document.getElementById('replyInput');",
+    "      if(inp) inp.value=message;",
+    "    });",
     "}",
     "",
     "// For chats outside the 24h window: send the approved re-engagement template.",
@@ -1241,7 +1359,7 @@ app.get("/dashboard", (req, res) => {
   ].join("\n");
   res.send(html);
 });
- 
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log("Glamly webhook running on port " + PORT));
-// v3.0 — bilingual bot, SSE dashboard, media, notifications, template button
+// v4.0 — bot switch, one-time greeting, loop guard, outgoing file attachments
