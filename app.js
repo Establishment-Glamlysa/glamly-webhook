@@ -682,6 +682,24 @@ app.post("/status", requireAuth, async (req, res) => {
   }
 });
 
+// Permanently delete a conversation and its messages. There is no undo, so
+// the dashboard asks for confirmation before calling this.
+app.post("/delete-chat", requireAuth, async (req, res) => {
+  const { number } = req.body;
+  if (!number || typeof number !== "string") {
+    return res.status(400).json({ error: "Invalid conversation" });
+  }
+  try {
+    await db.execute("DELETE FROM messages WHERE phone = ?", [number]);
+    await db.execute("DELETE FROM conversations WHERE phone = ?", [number]);
+    broadcast();
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Delete-chat error:", err.message);
+    res.status(500).json({ error: "Failed to delete the conversation" });
+  }
+});
+
 app.get("/booking/:id", requireAuth, async (req, res) => {
   res.json({
     id:       req.params.id,
@@ -990,6 +1008,7 @@ app.get("/dashboard", (req, res) => {
     ".ch-actions{display:flex;gap:6px}",
     ".act-btn{padding:5px 12px;border-radius:6px;font-size:12px;border:1px solid #ddd;background:white;color:#555;cursor:pointer}",
     ".act-btn.success{background:#1D9E75;color:white;border-color:#1D9E75}",
+    ".act-btn.danger{color:#C0392B;border-color:#E8C3BE}",
     ".messages{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:8px}",
     ".msg-wrap{display:flex;flex-direction:column;max-width:65%}",
     ".msg-wrap.right{align-self:flex-end;align-items:flex-end}",
@@ -1239,7 +1258,7 @@ app.get("/dashboard", (req, res) => {
     "",
     "  document.getElementById('chatArea').innerHTML =",
     "    '<div class=\"chat-head\"><div class=\"ch-left\"><div class=\"avatar\">'+esc(num.slice(-2))+'</div><div><div class=\"ch-name\">+'+esc(num)+'</div><div class=\"ch-sub\">Status: '+esc(data.status)+' | Lang: '+esc((data.lang||'ar').toUpperCase())+'</div></div></div>'+",
-    "    '<div class=\"ch-actions\"><button class=\"act-btn\" onclick=\"lookupBooking()\">Booking lookup</button><button class=\"act-btn success\" onclick=\"markResolved(\\''+esc(number)+'\\')\">Mark resolved</button></div></div>'+",
+    "    '<div class=\"ch-actions\"><button class=\"act-btn\" onclick=\"lookupBooking()\">Booking lookup</button><button class=\"act-btn success\" onclick=\"markResolved(\\''+esc(number)+'\\')\">Mark resolved</button><button class=\"act-btn danger\" onclick=\"deleteChat(\\''+esc(number)+'\\')\" title=\"Permanently delete this conversation\">Delete</button></div></div>'+",
     "    '<div class=\"messages\" id=\"messages\">'+msgsHtml+'</div>'+",
     "    '<div class=\"quick-replies\"><div class=\"qr-label\">Quick replies:</div>'+qrHtml+'</div>'+",
     "    '<div class=\"reply-box\">'+",
@@ -1375,6 +1394,25 @@ app.get("/dashboard", (req, res) => {
     "  fetch('/status',{method:'POST',headers:authHeaders(),body:JSON.stringify({number:number,status:'resolved'})})",
     "    .then(function(){ return loadConversations(); })",
     "    .then(function(){ if(activeNumber===number) openConversation(number); });",
+    "}",
+    "",
+    "// Permanent — asks twice, since there is no way to recover the messages.",
+    "function deleteChat(number){",
+    "  var num=number.replace('whatsapp:+','');",
+    "  if(!confirm('Delete the whole conversation with +'+num+'?\\n\\nAll messages will be permanently removed. This cannot be undone.')) return;",
+    "  if(!confirm('Are you sure? This is permanent.')) return;",
+    "  fetch('/delete-chat',{method:'POST',headers:authHeaders(),body:JSON.stringify({number:number})})",
+    "    .then(function(res){ return res.json(); })",
+    "    .then(function(data){",
+    "      if(data && data.error){ alert(data.error); return; }",
+    "      if(activeNumber===number){",
+    "        activeNumber=null;",
+    "        pendingAttachment=null;",
+    "        document.getElementById('chatArea').innerHTML='<div class=\"empty-state\"><p>Select a conversation</p></div>';",
+    "      }",
+    "      return loadConversations();",
+    "    })",
+    "    .catch(function(){ alert('Failed to delete the conversation'); });",
     "}",
     "",
     "function lookupBooking(){",
