@@ -609,6 +609,41 @@ app.post("/send-template", requireAuth, async (req, res) => {
   }
 });
 
+// Start a conversation with a number that has never messaged us. WhatsApp
+// only allows this with an approved template, so this reuses the support
+// template and creates the conversation row so it appears in the dashboard.
+app.post("/start-chat", requireAuth, async (req, res) => {
+  const { to, language } = req.body;
+  const phone = cleanPhone(to);
+  if (!phone) return res.status(400).json({ error: "Invalid phone number" });
+  const lang = language === "en" ? "en" : "ar";
+  const sid = lang === "ar" ? process.env.SUPPORT_TEMPLATE_SID_AR : process.env.SUPPORT_TEMPLATE_SID_EN;
+  if (!sid) return res.status(400).json({ error: "No approved template configured. Set SUPPORT_TEMPLATE_SID_AR / SUPPORT_TEMPLATE_SID_EN in Railway." });
+  const fullNumber = "whatsapp:+" + phone;
+  try {
+    await client.messages.create({ from: fromNumber, to: fullNumber, contentSid: sid });
+    // greeted_at is stamped so the auto-greeting never fires on their reply —
+    // we already started the conversation ourselves.
+    await db.execute(
+      "INSERT INTO conversations (phone, status, lang, greeted_at, last_seen) VALUES (?, 'agent', ?, NOW(), NOW()) " +
+      "ON DUPLICATE KEY UPDATE status = 'agent', lang = VALUES(lang), greeted_at = NOW(), last_seen = NOW()",
+      [fullNumber, lang]
+    );
+    await db.execute(
+      "INSERT INTO messages (phone, sender, message) VALUES (?, 'agent', ?)",
+      [fullNumber, "[conversation started — template sent]"]
+    );
+    broadcast();
+    res.json({ success: true, phone: fullNumber });
+  } catch (err) {
+    console.error("Start-chat error:", err.message);
+    if (err.code === 63016 || err.code === 21211) {
+      return res.status(400).json({ error: "WhatsApp rejected this number. Check it is a valid WhatsApp number with country code." });
+    }
+    res.status(500).json({ error: "Failed to start the conversation" });
+  }
+});
+
 // Proxy Twilio media — Twilio media URLs require account auth, so the
 // dashboard can't load them directly.
 app.get("/media/:id", requireAuth, async (req, res) => {
@@ -930,6 +965,8 @@ app.get("/dashboard", (req, res) => {
     ".filter-row{padding:8px 12px;display:flex;gap:5px;flex-wrap:wrap;border-bottom:1px solid #2D1B6E}",
     ".f-btn{padding:4px 10px;border-radius:10px;font-size:11px;border:none;cursor:pointer;background:#2D1B6E;color:#9F7FEA}",
     ".f-btn.active{background:#7F77DD;color:#EEEDFE}",
+    ".new-chat-row{padding:8px 12px;border-bottom:1px solid #2D1B6E}",
+    ".new-chat-btn{width:100%;padding:7px;border-radius:6px;border:none;background:#C8A84B;color:#1A0E3D;font-size:12px;font-weight:600;cursor:pointer}",
     ".search-box{padding:8px 12px;border-bottom:1px solid #2D1B6E}",
     ".search-box input{width:100%;padding:6px 10px;border-radius:6px;border:none;background:#2D1B6E;color:#E8DEFF;font-size:12px;outline:none}",
     ".conv-list{flex:1;overflow-y:auto}",
@@ -1013,6 +1050,7 @@ app.get("/dashboard", (req, res) => {
     "        <button class=\"f-btn\" onclick=\"setFilter('bot',this)\">Bot</button>",
     "        <button class=\"f-btn\" onclick=\"setFilter('resolved',this)\">Resolved</button>",
     "      </div>",
+    "      <div class=\"new-chat-row\"><button class=\"new-chat-btn\" onclick=\"startNewChat()\">+ New chat</button></div>",
     "      <div class=\"search-box\"><input id=\"searchInput\" placeholder=\"Search...\" oninput=\"renderList()\"></div>",
     "      <div class=\"conv-list\" id=\"convList\"></div>",
     "    </div>",
@@ -1310,6 +1348,27 @@ app.get("/dashboard", (req, res) => {
     "      return loadConversations();",
     "    })",
     "    .catch(function(){ alert('Failed to send template'); });",
+    "}",
+    "",
+    "// Open a conversation with a number that has never messaged us.",
+    "// WhatsApp requires an approved template for the first message.",
+    "function startNewChat(){",
+    "  var raw=prompt('Enter the number with country code, e.g. 9665XXXXXXXX:');",
+    "  if(!raw) return;",
+    "  var digits=raw.replace(/[^0-9]/g,'');",
+    "  if(digits.length>=9 && digits.charAt(0)==='0') digits=digits.substring(1);",
+    "  if(digits.length===9 && digits.charAt(0)==='5') digits='966'+digits;",
+    "  if(digits.length<10 || digits.length>15){ alert('That does not look like a valid number.'); return; }",
+    "  var lang=confirm('Send the Arabic template?\\n\\nOK = Arabic, Cancel = English')?'ar':'en';",
+    "  fetch('/start-chat',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:digits,language:lang})})",
+    "    .then(function(res){ return res.json(); })",
+    "    .then(function(data){",
+    "      if(data && data.error){ alert(data.error); return; }",
+    "      return loadConversations().then(function(){",
+    "        if(data && data.phone && conversations[data.phone]) openConversation(data.phone);",
+    "      });",
+    "    })",
+    "    .catch(function(){ alert('Failed to start the conversation'); });",
     "}",
     "",
     "function markResolved(number){",
