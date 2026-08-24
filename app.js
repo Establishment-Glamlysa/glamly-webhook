@@ -583,19 +583,60 @@ app.post("/reply", requireAuth, async (req, res) => {
   }
 });
 
-// Send a pre-approved template when the 24h WhatsApp window has closed.
+// ---------------------------------------------------------------------------
+// Approved WhatsApp templates. The two SUPPORT_* vars are picked up
+// automatically; any others go in EXTRA_TEMPLATES as comma-separated
+// "Label|SID" pairs, e.g.
+//   EXTRA_TEMPLATES = Provider contract|HXaaa...,Staff notice|HXbbb...
+// Only SIDs listed here can ever be sent — the dashboard passes an id, not
+// a raw SID, so nobody can send arbitrary templates through your account.
+// ---------------------------------------------------------------------------
+const SID_RE = /^HX[a-f0-9]{32}$/i;
+function listTemplates() {
+  const out = [];
+  if (SID_RE.test(process.env.SUPPORT_TEMPLATE_SID_AR || "")) {
+    out.push({ id: "support_ar", label: "Support (Arabic)", sid: process.env.SUPPORT_TEMPLATE_SID_AR, lang: "ar" });
+  }
+  if (SID_RE.test(process.env.SUPPORT_TEMPLATE_SID_EN || "")) {
+    out.push({ id: "support_en", label: "Support (English)", sid: process.env.SUPPORT_TEMPLATE_SID_EN, lang: "en" });
+  }
+  (process.env.EXTRA_TEMPLATES || "").split(",").forEach((pair, i) => {
+    const parts = pair.split("|");
+    if (parts.length !== 2) return;
+    const label = parts[0].trim();
+    const sid   = parts[1].trim();
+    if (!label || !SID_RE.test(sid)) return;
+    out.push({ id: "extra_" + i, label: label, sid: sid, lang: null });
+  });
+  return out;
+}
+
+// The dashboard needs the labels, never the SIDs.
+app.get("/templates", requireAuth, (req, res) => {
+  res.json(listTemplates().map(t => ({ id: t.id, label: t.label })));
+});
+
+function resolveTemplate(templateId, language) {
+  const all = listTemplates();
+  if (templateId) return all.find(t => t.id === templateId) || null;
+  const want = language === "ar" ? "support_ar" : "support_en";
+  return all.find(t => t.id === want) || null;
+}
+
+// Send an approved template — used both for chats outside the 24h window and
+// for any template you want to push to a provider or employee.
 app.post("/send-template", requireAuth, async (req, res) => {
-  const { to, language } = req.body;
+  const { to, language, templateId } = req.body;
   const phone = cleanPhone(to);
   if (!phone) return res.status(400).json({ error: "Invalid phone number" });
-  const sid = language === "ar" ? process.env.SUPPORT_TEMPLATE_SID_AR : process.env.SUPPORT_TEMPLATE_SID_EN;
-  if (!sid) return res.status(400).json({ error: "No support template configured. Create an approved template in Twilio and set SUPPORT_TEMPLATE_SID_EN / SUPPORT_TEMPLATE_SID_AR." });
+  const tpl = resolveTemplate(templateId, language);
+  if (!tpl) return res.status(400).json({ error: "That template is not configured. Add it in Railway under EXTRA_TEMPLATES or SUPPORT_TEMPLATE_SID_AR / _EN." });
   const fullNumber = "whatsapp:+" + phone;
   try {
-    await client.messages.create({ from: fromNumber, to: fullNumber, contentSid: sid });
+    await client.messages.create({ from: fromNumber, to: fullNumber, contentSid: tpl.sid });
     await db.execute(
       "INSERT INTO messages (phone, sender, message) VALUES (?, 'agent', ?)",
-      [fullNumber, "[template message sent]"]
+      [fullNumber, "[template sent: " + tpl.label + "]"]
     );
     await db.execute(
       "UPDATE conversations SET status = 'agent', last_seen = NOW() WHERE phone = ?",
@@ -613,15 +654,15 @@ app.post("/send-template", requireAuth, async (req, res) => {
 // only allows this with an approved template, so this reuses the support
 // template and creates the conversation row so it appears in the dashboard.
 app.post("/start-chat", requireAuth, async (req, res) => {
-  const { to, language } = req.body;
+  const { to, language, templateId } = req.body;
   const phone = cleanPhone(to);
   if (!phone) return res.status(400).json({ error: "Invalid phone number" });
   const lang = language === "en" ? "en" : "ar";
-  const sid = lang === "ar" ? process.env.SUPPORT_TEMPLATE_SID_AR : process.env.SUPPORT_TEMPLATE_SID_EN;
-  if (!sid) return res.status(400).json({ error: "No approved template configured. Set SUPPORT_TEMPLATE_SID_AR / SUPPORT_TEMPLATE_SID_EN in Railway." });
+  const tpl = resolveTemplate(templateId, lang);
+  if (!tpl) return res.status(400).json({ error: "That template is not configured. Add it in Railway under EXTRA_TEMPLATES or SUPPORT_TEMPLATE_SID_AR / _EN." });
   const fullNumber = "whatsapp:+" + phone;
   try {
-    await client.messages.create({ from: fromNumber, to: fullNumber, contentSid: sid });
+    await client.messages.create({ from: fromNumber, to: fullNumber, contentSid: tpl.sid });
     // greeted_at is stamped so the auto-greeting never fires on their reply —
     // we already started the conversation ourselves.
     await db.execute(
@@ -631,7 +672,7 @@ app.post("/start-chat", requireAuth, async (req, res) => {
     );
     await db.execute(
       "INSERT INTO messages (phone, sender, message) VALUES (?, 'agent', ?)",
-      [fullNumber, "[conversation started — template sent]"]
+      [fullNumber, "[conversation started — " + tpl.label + "]"]
     );
     broadcast();
     res.json({ success: true, phone: fullNumber });
@@ -1130,6 +1171,7 @@ app.get("/dashboard", (req, res) => {
     "  document.getElementById('loginScreen').style.display='none';",
     "  document.getElementById('app').style.display='flex';",
     "  loadConversations();",
+    "  loadTemplates();",
     "  initSSE();",
     "  if(window.Notification && Notification.permission==='default') Notification.requestPermission();",
     "}",
@@ -1355,18 +1397,30 @@ app.get("/dashboard", (req, res) => {
     "    });",
     "}",
     "",
-    "// For chats outside the 24h window: send the approved re-engagement template.",
-    "function sendTemplate(){",
-    "  if(!activeNumber) return;",
-    "  if(!confirm('Send the re-engagement template to this customer?')) return;",
-    "  var lang=(conversations[activeNumber]&&conversations[activeNumber].lang)||'ar';",
-    "  fetch('/send-template',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:activeNumber.replace('whatsapp:+',''),language:lang})})",
+    "// Templates configured in Railway, loaded once at login.",
+    "var templates=[];",
+    "function loadTemplates(){",
+    "  fetch('/templates',{headers:authHeaders()})",
     "    .then(function(res){ return res.json(); })",
-    "    .then(function(data){",
-    "      if(data && data.error){ alert(data.error); return; }",
-    "      return loadConversations();",
-    "    })",
-    "    .catch(function(){ alert('Failed to send template'); });",
+    "    .then(function(list){ if(Array.isArray(list)) templates=list; })",
+    "    .catch(function(){});",
+    "}",
+    "",
+    "// Returns the chosen template id, or null if there is nothing to send",
+    "// or the user cancelled.",
+    "function chooseTemplate(){",
+    "  if(!templates.length){",
+    "    alert('No templates configured yet.\\n\\nAdd them in Railway: SUPPORT_TEMPLATE_SID_AR / _EN, or EXTRA_TEMPLATES.');",
+    "    return null;",
+    "  }",
+    "  if(templates.length===1) return templates[0].id;",
+    "  var lines='Which template?\\n\\n';",
+    "  for(var i=0;i<templates.length;i++) lines += (i+1)+') '+templates[i].label+'\\n';",
+    "  var pick=prompt(lines+'\\nType the number:');",
+    "  if(!pick) return null;",
+    "  var n=parseInt(pick,10);",
+    "  if(!n || n<1 || n>templates.length){ alert('Not a valid choice.'); return null; }",
+    "  return templates[n-1].id;",
     "}",
     "",
     "// Open a conversation with a number that has never messaged us.",
@@ -1378,8 +1432,9 @@ app.get("/dashboard", (req, res) => {
     "  if(digits.length>=9 && digits.charAt(0)==='0') digits=digits.substring(1);",
     "  if(digits.length===9 && digits.charAt(0)==='5') digits='966'+digits;",
     "  if(digits.length<10 || digits.length>15){ alert('That does not look like a valid number.'); return; }",
-    "  var lang=confirm('Send the Arabic template?\\n\\nOK = Arabic, Cancel = English')?'ar':'en';",
-    "  fetch('/start-chat',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:digits,language:lang})})",
+    "  var tplId=chooseTemplate();",
+    "  if(!tplId) return;",
+    "  fetch('/start-chat',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:digits,templateId:tplId})})",
     "    .then(function(res){ return res.json(); })",
     "    .then(function(data){",
     "      if(data && data.error){ alert(data.error); return; }",
@@ -1388,6 +1443,21 @@ app.get("/dashboard", (req, res) => {
     "      });",
     "    })",
     "    .catch(function(){ alert('Failed to start the conversation'); });",
+    "}",
+    "",
+    "// Send any approved template to the open chat — also the way to reach",
+    "// someone after the 24h WhatsApp window has closed.",
+    "function sendTemplate(){",
+    "  if(!activeNumber) return;",
+    "  var tplId=chooseTemplate();",
+    "  if(!tplId) return;",
+    "  fetch('/send-template',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:activeNumber.replace('whatsapp:+',''),templateId:tplId})})",
+    "    .then(function(res){ return res.json(); })",
+    "    .then(function(data){",
+    "      if(data && data.error){ alert(data.error); return; }",
+    "      return loadConversations();",
+    "    })",
+    "    .catch(function(){ alert('Failed to send template'); });",
     "}",
     "",
     "function markResolved(number){",
