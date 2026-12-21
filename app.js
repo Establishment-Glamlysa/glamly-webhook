@@ -89,6 +89,90 @@ function makeGiftCode() {
   return crypto.randomBytes(4).toString("hex").toUpperCase();
 }
 
+// ---------------------------------------------------------------------------
+// Dashboard settings (stored in the database, edited by admins in the UI)
+// ---------------------------------------------------------------------------
+const DEFAULT_SETTINGS = {
+  slaMinutes: 15,                       // chats waiting longer than this are flagged
+  hoursEnabled: false,                  // send an "we're closed" reply outside hours
+  hoursDays: [0, 1, 2, 3, 4, 5, 6],     // 0 = Sunday … 6 = Saturday (Riyadh time)
+  hoursOpen: "09:00",
+  hoursClose: "23:00",
+  awayAr: "أهلاً بك في قلاملي 💜\nوصلتنا رسالتك خارج أوقات العمل. فريقنا متواجد يومياً من {open} إلى {close}، وسنرد عليك أول ما نبدأ.",
+  awayEn: "Welcome to Glamly 💜\nWe got your message outside our working hours. Our team is available daily from {open} to {close} and will reply as soon as we're back.",
+  ratingEnabled: false,                 // ask for a 1-5 rating when a chat is resolved
+  ratingAskAr: "سعدنا بخدمتك 💜\nكيف تقيّمين تجربتك مع خدمة العملاء؟ أرسلي رقم من 1 إلى 5 (5 = ممتازة).",
+  ratingAskEn: "It was a pleasure helping you 💜\nHow would you rate our support? Reply with a number from 1 to 5 (5 = excellent).",
+  ratingThanksAr: "شكراً لتقييمك 💜",
+  ratingThanksEn: "Thank you for your rating 💜"
+};
+let SETTINGS = Object.assign({}, DEFAULT_SETTINGS);
+
+async function loadSettings() {
+  const [rows] = await db.execute("SELECT k, v FROM settings");
+  const s = Object.assign({}, DEFAULT_SETTINGS);
+  for (const r of rows) {
+    if (!(r.k in DEFAULT_SETTINGS)) continue;
+    try { s[r.k] = JSON.parse(r.v); } catch { /* keep default */ }
+  }
+  SETTINGS = s;
+}
+
+// Validates an admin's settings update against the defaults' shapes.
+function cleanSettings(input) {
+  const out = {};
+  const time = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v)) ? String(v) : null;
+  for (const k of Object.keys(input || {})) {
+    if (!(k in DEFAULT_SETTINGS)) continue;
+    const v = input[k], d = DEFAULT_SETTINGS[k];
+    if (typeof d === "boolean") out[k] = !!v;
+    else if (k === "slaMinutes") { const n = Math.round(Number(v)); if (n >= 1 && n <= 1440) out[k] = n; }
+    else if (k === "hoursDays") { if (Array.isArray(v)) out[k] = [...new Set(v.map(Number).filter(n => n >= 0 && n <= 6))].sort(); }
+    else if (k === "hoursOpen" || k === "hoursClose") { const t = time(v); if (t) out[k] = t; }
+    else if (typeof d === "string") { const t = String(v || "").trim().slice(0, 1000); if (t) out[k] = t; }
+  }
+  return out;
+}
+
+// Current day/time in Riyadh, independent of the server's timezone.
+function riyadhNow() {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Riyadh", weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+    .formatToParts(new Date());
+  const get = t => (parts.find(p => p.type === t) || {}).value;
+  const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(get("weekday"));
+  return { day, minutes: Number(get("hour")) * 60 + Number(get("minute")) };
+}
+function isOpenNow() {
+  if (!SETTINGS.hoursEnabled) return true;
+  const { day, minutes } = riyadhNow();
+  const toMin = t => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  const open = toMin(SETTINGS.hoursOpen), close = toMin(SETTINGS.hoursClose);
+  if (open === close) return SETTINGS.hoursDays.includes(day);
+  if (open < close) return SETTINGS.hoursDays.includes(day) && minutes >= open && minutes < close;
+  // Overnight shift, e.g. 16:00 → 02:00: after midnight counts as the previous day.
+  if (minutes >= open) return SETTINGS.hoursDays.includes(day);
+  if (minutes < close) return SETTINGS.hoursDays.includes((day + 6) % 7);
+  return false;
+}
+function fillHours(text) {
+  return String(text).split("{open}").join(SETTINGS.hoursOpen).split("{close}").join(SETTINGS.hoursClose);
+}
+// "5", "٥", " 4 " → 4; anything else → null.
+function parseRating(text) {
+  const t = String(text || "").trim().replace(/[٠-٩]/g, c => String("٠١٢٣٤٥٦٧٨٩".indexOf(c)));
+  return /^[1-5]$/.test(t) ? Number(t) : null;
+}
+// Store and send an automatic message (greeting, away, rating) to a chat.
+async function sendBotMessage(to, text) {
+  await db.execute("INSERT INTO messages (phone, sender, message) VALUES (?, 'bot', ?)", [to, text]);
+  try { await client.messages.create({ from: fromNumber, to: to, body: text }); }
+  catch (sendErr) { console.error("Auto message send failed:", sendErr.message); }
+}
+async function logEvent(phone, type, agent, detail) {
+  try { await db.execute("INSERT INTO conversation_events (phone, type, agent, detail) VALUES (?, ?, ?, ?)", [phone, type, agent || null, detail || null]); }
+  catch (e) { console.error("Event log failed:", e.message); }
+}
+
 let db;
 async function connectDB() {
   try {
@@ -184,6 +268,43 @@ async function connectDB() {
     await ensureColumn("conversations", "tags VARCHAR(255) NULL");
     await ensureColumn("conversations", "last_read_id INT DEFAULT 0");
     await ensureColumn("messages", "agent_name VARCHAR(100) NULL");
+
+    // --- v6 additions ---------------------------------------------------------
+    // Dashboard settings editable by admins (business hours, ratings, SLA…).
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS settings (
+        k VARCHAR(64) PRIMARY KEY,
+        v TEXT
+      )
+    `);
+    // Who resolved / reopened / assigned what, and when — feeds the reports.
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS conversation_events (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        phone VARCHAR(50) NOT NULL,
+        type VARCHAR(20) NOT NULL,
+        agent VARCHAR(50),
+        detail VARCHAR(100),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_events_created (created_at)
+      )
+    `);
+    // Customer satisfaction ratings (1-5) collected after a chat is resolved.
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS ratings (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        phone VARCHAR(50) NOT NULL,
+        rating TINYINT NOT NULL,
+        agent VARCHAR(50),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_ratings_created (created_at)
+      )
+    `);
+    await ensureColumn("conversations", "away_sent_at DATETIME NULL");
+    await ensureColumn("conversations", "rating_requested_at DATETIME NULL");
+    try { await db.execute("CREATE INDEX idx_messages_created ON messages (created_at)"); }
+    catch (e) { if (e.code !== "ER_DUP_KEYNAME") throw e; }
+    await loadSettings();
 
     // Seed the quick replies the old dashboard had hard-coded, once.
     const [[qrCount]] = await db.execute("SELECT COUNT(*) AS n FROM quick_replies");
@@ -415,7 +536,7 @@ app.post("/webhook", (req, res, next) => {
       );
 
       const [existing] = await db.execute(
-        "SELECT status, lang FROM conversations WHERE phone = ?",
+        "SELECT status, lang, assigned_to, (rating_requested_at IS NOT NULL AND rating_requested_at > NOW() - INTERVAL 2 DAY) AS awaiting_rating FROM conversations WHERE phone = ?",
         [from]
       );
       const currentStatus = existing.length ? existing[0].status : "bot";
@@ -427,34 +548,58 @@ app.post("/webhook", (req, res, next) => {
         await db.execute("UPDATE conversations SET lang = ? WHERE phone = ?", [detected, from]);
       }
 
+      // A bare 1-5 right after we asked for a rating is the rating itself —
+      // save it, thank her, and keep the chat resolved.
+      const rating = existing.length && Number(existing[0].awaiting_rating) === 1 && !mediaUrl ? parseRating(message) : null;
+      if (rating) {
+        const [claim] = await db.execute(
+          "UPDATE conversations SET rating_requested_at = NULL, last_read_id = (SELECT m.mx FROM (SELECT IFNULL(MAX(id), 0) AS mx FROM messages WHERE phone = ?) m) " +
+          "WHERE phone = ? AND rating_requested_at IS NOT NULL",
+          [from, from]
+        );
+        if (claim.affectedRows === 1) {
+          await db.execute("INSERT INTO ratings (phone, rating, agent) VALUES (?, ?, ?)", [from, rating, existing[0].assigned_to || null]);
+          await logEvent(from, "rated", existing[0].assigned_to, String(rating));
+          await sendBotMessage(from, lang === "en" ? SETTINGS.ratingThanksEn : SETTINGS.ratingThanksAr);
+          broadcast();
+          return res.type("text/xml").send("<Response></Response>");
+        }
+      }
+      // Anything else after a rating request means she still needs help.
+      if (existing.length && Number(existing[0].awaiting_rating) === 1) {
+        await db.execute("UPDATE conversations SET rating_requested_at = NULL WHERE phone = ?", [from]);
+      }
+
       if (!BOT_ENABLED || currentStatus === "agent" || currentStatus === "pending") {
         await db.execute(
           "UPDATE conversations SET status = 'pending' WHERE phone = ?",
           [from]
         );
         if (currentStatus !== "pending") notifyAgents(from, message || "[media]");
+        if (currentStatus === "resolved") logEvent(from, "reopened", null, "customer");
 
-        // Claim the greeting atomically — the database itself guarantees one
-        // send per number, however many messages arrive at once.
-        let mayGreet = false;
-        if (AUTO_GREETING && currentStatus !== "agent") {
+        if (!isOpenNow()) {
+          // Outside working hours: one "we're closed" reply per 12 hours,
+          // instead of the normal greeting.
           const [claim] = await db.execute(
-            "UPDATE conversations SET greeted_at = NOW() WHERE phone = ? AND (greeted_at IS NULL OR greeted_at < (NOW() - INTERVAL 7 DAY))",
+            "UPDATE conversations SET away_sent_at = NOW(), greeted_at = NOW() WHERE phone = ? AND (away_sent_at IS NULL OR away_sent_at < (NOW() - INTERVAL 12 HOUR))",
             [from]
           );
-          mayGreet = claim.affectedRows === 1;
-        }
-        if (mayGreet) {
-          const greeting = detected === "en" ? GREETING.en : GREETING.ar;
-          await db.execute(
-            "INSERT INTO messages (phone, sender, message) VALUES (?, 'bot', ?)",
-            [from, greeting]
-          );
-          try {
-            await client.messages.create({ from: fromNumber, to: from, body: greeting });
-          } catch (sendErr) {
-            console.error("Greeting send failed:", sendErr.message);
+          if (claim.affectedRows === 1) {
+            await sendBotMessage(from, fillHours(detected === "en" ? SETTINGS.awayEn : SETTINGS.awayAr));
           }
+        } else {
+          // Claim the greeting atomically — the database itself guarantees one
+          // send per number, however many messages arrive at once.
+          let mayGreet = false;
+          if (AUTO_GREETING && currentStatus !== "agent") {
+            const [claim] = await db.execute(
+              "UPDATE conversations SET greeted_at = NOW() WHERE phone = ? AND (greeted_at IS NULL OR greeted_at < (NOW() - INTERVAL 7 DAY))",
+              [from]
+            );
+            mayGreet = claim.affectedRows === 1;
+          }
+          if (mayGreet) await sendBotMessage(from, detected === "en" ? GREETING.en : GREETING.ar);
         }
       } else {
         const bot = getBotReply(message, lang);
@@ -587,7 +732,12 @@ app.get("/conversations", requireAuth, async (req, res) => {
              lm.message AS last_message, lm.sender AS last_sender, lm.media_type AS last_media,
              lm.created_at AS last_time,
              (SELECT COUNT(*) FROM messages u WHERE u.phone = c.phone AND u.sender = 'customer' AND u.id > IFNULL(c.last_read_id, 0)) AS unread,
-             TIMESTAMPDIFF(SECOND, (SELECT MAX(lc.created_at) FROM messages lc WHERE lc.phone = c.phone AND lc.sender = 'customer'), NOW()) AS secs_since_customer
+             TIMESTAMPDIFF(SECOND, (SELECT MAX(lc.created_at) FROM messages lc WHERE lc.phone = c.phone AND lc.sender = 'customer'), NOW()) AS secs_since_customer,
+             TIMESTAMPDIFF(SECOND, lm.created_at, NOW()) AS secs_since_last,
+             TIMESTAMPDIFF(SECOND, (SELECT MIN(w.created_at) FROM messages w WHERE w.phone = c.phone AND w.sender = 'customer'
+               AND w.id > IFNULL((SELECT MAX(a.id) FROM messages a WHERE a.phone = c.phone AND a.sender = 'agent'), 0)), NOW()) AS secs_waiting,
+             (SELECT r.rating FROM ratings r WHERE r.phone = c.phone ORDER BY r.id DESC LIMIT 1) AS last_rating,
+             (c.rating_requested_at IS NOT NULL) AS awaiting_rating
       FROM conversations c
       LEFT JOIN messages lm ON lm.id = (SELECT MAX(id) FROM messages WHERE phone = c.phone)
       ORDER BY c.last_seen DESC
@@ -606,7 +756,11 @@ app.get("/conversations", requireAuth, async (req, res) => {
       lastMedia:         r.last_media || null,
       lastTime:          r.last_time || r.last_seen,
       unread:            Number(r.unread) || 0,
-      secsSinceCustomer: r.secs_since_customer == null ? null : Number(r.secs_since_customer)
+      secsSinceCustomer: r.secs_since_customer == null ? null : Number(r.secs_since_customer),
+      secsSinceLast:     r.secs_since_last == null ? null : Number(r.secs_since_last),
+      secsWaiting:       r.secs_waiting == null ? null : Number(r.secs_waiting),
+      lastRating:        r.last_rating == null ? null : Number(r.last_rating),
+      awaitingRating:    Number(r.awaiting_rating) === 1
     })));
   } catch (err) {
     console.error("Conversations error:", err.message);
@@ -689,6 +843,7 @@ app.post("/assign", requireAuth, async (req, res) => {
       if (!rows.length) return res.status(400).json({ error: "Unknown agent" });
     }
     await db.execute("UPDATE conversations SET assigned_to = ? WHERE phone = ?", [who, phone]);
+    await logEvent(phone, "assigned", req.agent.username, who || "-");
     broadcast();
     res.json({ success: true });
   } catch (err) {
@@ -910,7 +1065,23 @@ app.post("/status", requireAuth, async (req, res) => {
     return res.status(400).json({ error: "Invalid status" });
   }
   try {
-    await db.execute("UPDATE conversations SET status = ? WHERE phone = ?", [status, number]);
+    const [before] = await db.execute(
+      "SELECT status, lang, TIMESTAMPDIFF(SECOND, (SELECT MAX(created_at) FROM messages WHERE phone = ? AND sender = 'customer'), NOW()) AS secs FROM conversations WHERE phone = ?",
+      [number, number]
+    );
+    if (!before.length) return res.status(404).json({ error: "Conversation not found" });
+    await db.execute(
+      "UPDATE conversations SET status = ?" + (status !== "resolved" ? ", rating_requested_at = NULL" : "") + " WHERE phone = ?",
+      [status, number]
+    );
+    if (before[0].status !== status) await logEvent(number, status === "resolved" ? "resolved" : "reopened", req.agent.username, status);
+    // Ask for a rating when a chat is resolved — only while WhatsApp's 24h
+    // window is still open, and only on a real change of state.
+    const secs = before[0].secs == null ? null : Number(before[0].secs);
+    if (status === "resolved" && before[0].status !== "resolved" && SETTINGS.ratingEnabled && secs != null && secs < 86000) {
+      await db.execute("UPDATE conversations SET rating_requested_at = NOW() WHERE phone = ?", [number]);
+      await sendBotMessage(number, before[0].lang === "en" ? SETTINGS.ratingAskEn : SETTINGS.ratingAskAr);
+    }
     broadcast();
     res.json({ success: true });
   } catch (err) {
@@ -969,7 +1140,11 @@ app.get("/booking/:id", requireAuth, async (req, res) => {
 // Who am I / agents (admin manages, everyone can list for assignment)
 // ---------------------------------------------------------------------------
 app.get("/me", requireAuth, (req, res) => {
-  res.json({ username: req.agent.username, name: req.agent.name, role: req.agent.role, bookingLookup: !!process.env.BOOKING_API_URL });
+  res.json({
+    username: req.agent.username, name: req.agent.name, role: req.agent.role,
+    bookingLookup: !!process.env.BOOKING_API_URL, customerLookup: !!process.env.CUSTOMER_API_URL,
+    slaMinutes: SETTINGS.slaMinutes, openNow: isOpenNow()
+  });
 });
 
 app.get("/agents", requireAuth, async (req, res) => {
@@ -1077,6 +1252,183 @@ app.post("/quick-replies/delete", requireAuth, async (req, res) => {
     console.error("Delete quick reply error:", err.message);
     res.status(500).json({ error: "Failed to delete" });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Settings (everyone can read, admins can change)
+// ---------------------------------------------------------------------------
+app.get("/settings", requireAuth, (req, res) => {
+  res.json(Object.assign({}, SETTINGS, { openNow: isOpenNow() }));
+});
+
+app.post("/settings", requireAuth, requireAdmin, async (req, res) => {
+  const clean = cleanSettings(req.body);
+  if (!Object.keys(clean).length) return res.status(400).json({ error: "Nothing to save" });
+  try {
+    for (const k of Object.keys(clean)) {
+      await db.execute("INSERT INTO settings (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)", [k, JSON.stringify(clean[k])]);
+    }
+    await loadSettings();
+    broadcast();
+    res.json(Object.assign({}, SETTINGS, { openNow: isOpenNow() }));
+  } catch (err) {
+    console.error("Settings error:", err.message);
+    res.status(500).json({ error: "Failed to save settings" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Search across every message, not only the last one.
+// ---------------------------------------------------------------------------
+app.get("/search", requireAuth, async (req, res) => {
+  const q = String(req.query.q || "").trim().slice(0, 100);
+  if (q.length < 2) return res.json([]);
+  const like = "%" + q.replace(/[\\%_]/g, c => "\\" + c) + "%";
+  try {
+    const [rows] = await db.execute(
+      "SELECT phone, message, created_at FROM messages WHERE message LIKE ? ORDER BY id DESC LIMIT 300",
+      [like]
+    );
+    const seen = new Map();
+    for (const r of rows) {
+      if (!seen.has(r.phone)) seen.set(r.phone, { phone: r.phone, snippet: String(r.message).slice(0, 160), time: r.created_at, hits: 0 });
+      seen.get(r.phone).hits++;
+    }
+    res.json([...seen.values()].slice(0, 50));
+  } catch (err) {
+    console.error("Search error:", err.message);
+    res.status(500).json({ error: "Search failed" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Customer profile from the Glamly app (Laravel), looked up by phone number:
+//   CUSTOMER_API_URL = https://api.glamlysa.com/api/support/customers/{phone}
+//   (uses the same BOOKING_API_KEY header). {phone} is digits only, e.g. 9665XXXXXXXX
+// ---------------------------------------------------------------------------
+app.get("/customer", requireAuth, async (req, res) => {
+  const digits = String(req.query.phone || "").replace(/\D/g, "");
+  if (!/^\d{8,15}$/.test(digits)) return res.status(400).json({ error: "Invalid phone" });
+  const tpl = process.env.CUSTOMER_API_URL || "";
+  if (!tpl) return res.json({ configured: false });
+  try {
+    const url = tpl.includes("{phone}") ? tpl.replace("{phone}", digits) : tpl.replace(/\/$/, "") + "/" + digits;
+    const upstream = await fetch(url, {
+      headers: { "X-API-Key": process.env.BOOKING_API_KEY || "", Accept: "application/json" },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (upstream.status === 404) return res.json({ configured: true, found: false });
+    if (!upstream.ok) return res.status(502).json({ error: "Customer service error (" + upstream.status + ")" });
+    const data = await upstream.json();
+    const customer = data && typeof data === "object" && data.data && typeof data.data === "object" ? data.data : data;
+    res.json({ configured: true, found: true, customer: customer });
+  } catch (err) {
+    console.error("Customer lookup error:", err.message);
+    res.status(502).json({ error: "Could not reach the customer service" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Reports: volume, first-response time, resolutions and ratings per agent.
+// ---------------------------------------------------------------------------
+const riyadhDay = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Riyadh", year: "numeric", month: "2-digit", day: "2-digit" });
+function median(arr) { if (!arr.length) return null; const s = arr.slice().sort((a, b) => a - b); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2); }
+function avg(arr) { return arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : null; }
+
+app.get("/stats", requireAuth, async (req, res) => {
+  const days = [1, 7, 30, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 7;
+  try {
+    const [[{ since }]] = await db.execute("SELECT NOW() - INTERVAL " + days + " DAY AS since");
+    const [msgs] = await db.execute(
+      "SELECT phone, sender, agent_name, created_at FROM messages WHERE created_at >= ? ORDER BY phone, id LIMIT 100000", [since]);
+    const [convNew] = await db.execute("SELECT created_at FROM conversations WHERE created_at >= ?", [since]);
+    const [events] = await db.execute("SELECT type, agent, phone, created_at FROM conversation_events WHERE created_at >= ?", [since]);
+    const [ratings] = await db.execute("SELECT rating, agent, created_at FROM ratings WHERE created_at >= ?", [since]);
+    const [agentRows] = await db.execute("SELECT username, name FROM agents");
+    const [[open]] = await db.execute(
+      "SELECT SUM(status = 'pending') AS waiting, SUM(status IN ('pending','agent')) AS open_chats, " +
+      "SUM(status = 'pending' AND TIMESTAMPDIFF(MINUTE, (SELECT MAX(created_at) FROM messages m WHERE m.phone = c.phone AND m.sender = 'customer'), NOW()) >= ?) AS overdue " +
+      "FROM conversations c", [SETTINGS.slaMinutes]);
+
+    const nameOf = { admin: process.env.ADMIN_NAME || "Admin" };
+    agentRows.forEach(a => { nameOf[a.username] = a.name; });
+    const agents = {};
+    const A = name => (agents[name] = agents[name] || { name, replies: 0, chats: new Set(), responses: [], resolved: 0, ratings: [] });
+
+    // Day buckets (Riyadh time), oldest first.
+    const byDay = {};
+    for (let i = days - 1; i >= 0; i--) {
+      const d = riyadhDay.format(new Date(Date.now() - i * 86400000));
+      byDay[d] = { day: d, newChats: 0, customerMsgs: 0, replies: 0, resolved: 0 };
+    }
+    const bucket = t => byDay[riyadhDay.format(new Date(t))];
+
+    // First-response time: from the first customer message that is waiting
+    // for an answer, to the next agent reply in the same chat.
+    const responses = [];
+    let curPhone = null, waitingSince = null;
+    for (const m of msgs) {
+      if (m.phone !== curPhone) { curPhone = m.phone; waitingSince = null; }
+      const t = new Date(m.created_at).getTime();
+      const b = bucket(m.created_at);
+      if (m.sender === "customer") {
+        if (b) b.customerMsgs++;
+        if (waitingSince == null) waitingSince = t;
+      } else if (m.sender === "agent") {
+        if (b) b.replies++;
+        const who = m.agent_name || "";
+        const a = A(who); a.replies++; a.chats.add(m.phone);
+        if (waitingSince != null) {
+          const secs = Math.max(0, Math.round((t - waitingSince) / 1000));
+          responses.push(secs); a.responses.push(secs);
+          waitingSince = null;
+        }
+      }
+    }
+    convNew.forEach(c => { const b = bucket(c.created_at); if (b) b.newChats++; });
+    let resolvedTotal = 0;
+    events.forEach(e => {
+      if (e.type !== "resolved") return;
+      resolvedTotal++;
+      const b = bucket(e.created_at); if (b) b.resolved++;
+      if (e.agent) A(nameOf[e.agent] || e.agent).resolved++;
+    });
+    const dist = [0, 0, 0, 0, 0];
+    ratings.forEach(r => { dist[r.rating - 1]++; if (r.agent) A(nameOf[r.agent] || r.agent).ratings.push(r.rating); });
+    const ratingAvg = ratings.length ? Math.round(ratings.reduce((s, r) => s + r.rating, 0) / ratings.length * 10) / 10 : null;
+
+    res.json({
+      days,
+      totals: {
+        newChats: convNew.length,
+        customerMsgs: msgs.filter(m => m.sender === "customer").length,
+        replies: msgs.filter(m => m.sender === "agent").length,
+        resolved: resolvedTotal,
+        avgFirstResponse: avg(responses),
+        medianFirstResponse: median(responses),
+        ratingAvg, ratingCount: ratings.length, ratingDist: dist,
+        waiting: Number(open.waiting) || 0, open: Number(open.open_chats) || 0, overdue: Number(open.overdue) || 0
+      },
+      daily: Object.values(byDay),
+      agents: Object.values(agents).map(a => ({
+        name: a.name, replies: a.replies, chats: a.chats.size, resolved: a.resolved,
+        avgFirstResponse: avg(a.responses), medianFirstResponse: median(a.responses),
+        ratingAvg: a.ratings.length ? Math.round(a.ratings.reduce((x, y) => x + y, 0) / a.ratings.length * 10) / 10 : null,
+        ratingCount: a.ratings.length
+      })).sort((x, y) => y.replies - x.replies)
+    });
+  } catch (err) {
+    console.error("Stats error:", err.message);
+    res.status(500).json({ error: "Failed to build report" });
+  }
+});
+
+// support.glamlysa.com (or any host starting with "support.") opens the
+// dashboard directly; other hosts' home page goes to the main website.
+app.get("/", (req, res) => {
+  const host = String(req.hostname || "");
+  if (/^support\./i.test(host) || /^dashboard\./i.test(host)) return res.redirect(302, "/dashboard");
+  res.redirect(302, process.env.HOME_REDIRECT_URL || "https://glamlysa.com");
 });
 
 // ---------------------------------------------------------------------------
@@ -1331,4 +1683,4 @@ app.get("/dashboard", (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log("Glamly webhook running on port " + PORT));
-// v5.0 — new support dashboard: agent logins, assignment, notes, quick replies, booking lookup
+// v6.0 — reports, business hours, ratings, full-text search, customer lookup, overdue flags
