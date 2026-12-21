@@ -109,8 +109,18 @@ const DEFAULT_SETTINGS = {
   ratingAskEn: "It was a pleasure helping you 💜\nHow would you rate our support? Reply with a number from 1 to 5 (5 = excellent).",
   ratingThanksAr: "شكراً لتقييمك 💜",
   ratingThanksEn: "Thank you for your rating 💜",
-  aiEnabled: true,                      // AI triage (needs ANTHROPIC_API_KEY in Railway)
-  aiRouting: {}                         // category → username, e.g. { "complaint": "admin" }
+  aiEnabled: true,                      // auto-labelling on/off (keywords, or AI if ANTHROPIC_API_KEY is set)
+  aiRouting: {},                        // category → username, e.g. { "complaint": "admin" }
+  // Free keyword labelling — admins can edit these lists in the dashboard settings.
+  keywords: {
+    complaint: "شكوى, اشتكي, بشتكي, زعلان, زعلانه, سيء, سيئ, سيئه, مو راضي, مب راضي, غير راضي, ما عجبني, ما عجبتني, خربت, خربوا, خربو, تأخر, متأخر, تأخير, ما جات, ما جت, ما حضرت, ما حضر, وقحه, قليل ادب, احتيال, نصب, مقرف, حرقت, حساسيه, جرح, اسوأ, مهمل, complaint, terrible, worst, rude, unhappy, disappointed, scam",
+    payment: "الدفع, ادفع, دفعت, انخصم, خصموا, انسحب, سحبوا, المبلغ, فلوسي, استرداد, استرجاع, رجعوا فلوسي, ابل باي, apple pay, مدى, فيزا, البطاقه, فاتوره, refund, payment, charged, card, invoice",
+    booking: "حجز, حجزي, موعد, موعدي, الغي, الغاء, تغيير الموعد, اغير الموعد, تعديل, تأجيل, اأجل, booking, appointment, cancel, reschedule",
+    salon: "صالوني, اسجل صالون, تسجيل صالون, سجلت صالون, انضم, شراكه, مقدمة خدمه, مزوده خدمه, عموله, ارباحي, تحويل الارباح, my salon, register my salon, partner, commission, payout",
+    gift: "هديه, اهداء, اهدي, gift",
+    inquiry: "كم سعر, بكم, الاسعار, اسعار, السعر, متى, وش الخدمات, فيه خدمه, عندكم, وين, فين, كيف, ايش, وش, هل, price, how much, do you have, where, when"
+  },
+  urgentWords: "مستعجل, ضروري, عاجل, الحين, حالا, فورا, urgent, asap, immediately"
 };
 let SETTINGS = Object.assign({}, DEFAULT_SETTINGS);
 
@@ -135,6 +145,14 @@ function cleanSettings(input) {
     else if (k === "slaMinutes") { const n = Math.round(Number(v)); if (n >= 1 && n <= 1440) out[k] = n; }
     else if (k === "hoursDays") { if (Array.isArray(v)) out[k] = [...new Set(v.map(Number).filter(n => n >= 0 && n <= 6))].sort(); }
     else if (k === "hoursOpen" || k === "hoursClose") { const t = time(v); if (t) out[k] = t; }
+    else if (k === "keywords") {
+      if (v && typeof v === "object") {
+        const r = {};
+        for (const c of AI_CATEGORIES) if (typeof v[c] === "string") r[c] = v[c].slice(0, 3000);
+        out[k] = Object.assign({}, DEFAULT_SETTINGS.keywords, r);
+      }
+    }
+    else if (k === "urgentWords") { out[k] = String(v || "").slice(0, 1000); }
     else if (k === "aiRouting") {
       if (v && typeof v === "object") {
         const r = {};
@@ -243,22 +261,69 @@ async function pushToAgents(phone, payload) {
 const AI_CATEGORIES = ["complaint", "booking", "payment", "inquiry", "salon", "gift", "other"];
 const AI_MODEL = process.env.AI_MODEL || "claude-haiku-5-5";
 const aiTimers = new Map();
-function aiAvailable() { return !!process.env.ANTHROPIC_API_KEY && SETTINGS.aiEnabled !== false; }
+function triageEnabled() { return SETTINGS.aiEnabled !== false; }
+function aiAvailable() { return !!process.env.ANTHROPIC_API_KEY && triageEnabled(); }
 
-// Wait 20 s after the last message so a burst of short messages is read together.
+// ---- Free keyword labelling ------------------------------------------------
+// Normalise Arabic so "إلغاء", "الغاء" and "الغآء" all match the same word.
+function normAr(t) {
+  return String(t || "").toLowerCase()
+    .replace(/[\u064B-\u0652\u0640]/g, "")
+    .replace(/[أإآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي").replace(/ؤ/g, "و").replace(/ئ/g, "ي")
+    .replace(/[٠-٩]/g, c => String("٠١٢٣٤٥٦٧٨٩".indexOf(c)))
+    .replace(/\s+/g, " ");
+}
+function wordList(str) { return String(str || "").split(/[,،\n]/).map(w => normAr(w).trim()).filter(w => w.length >= 2); }
+function hasWord(text, w) {
+  if (/^[a-z0-9 ]+$/.test(w)) return new RegExp("(^|[^a-z])" + w.replace(/ /g, "\\s+") + "($|[^a-z])").test(text);
+  return text.includes(w);
+}
+function rulesLabel(rows) {
+  // Read what the customer wrote since the team last replied (up to 6 messages).
+  let lastAgent = -1;
+  rows.forEach((m, i) => { if (m.sender === "agent") lastAgent = i; });
+  const recent = rows.slice(lastAgent + 1).filter(m => m.sender === "customer").slice(-6);
+  const pool = (recent.length ? recent : rows.filter(m => m.sender === "customer").slice(-3)).map(m => m.message || "").join(" \n ");
+  const text = normAr(pool);
+  if (!text.trim()) return null;
+  const order = ["complaint", "payment", "booking", "salon", "gift", "inquiry"];
+  const kw = SETTINGS.keywords || DEFAULT_SETTINGS.keywords;
+  let best = null, bestHits = 0, matched = [];
+  for (const c of order) {
+    const hits = wordList(kw[c]).filter(w => hasWord(text, w));
+    // Earlier categories win ties (a complaint about a booking is a complaint).
+    // Question words are weak signals, so they count half.
+    const score = hits.length * (c === "inquiry" ? 0.5 : 1);
+    if (score > bestHits) { best = c; bestHits = score; matched = hits; }
+  }
+  if (!best) best = /[?؟]/.test(pool) ? "inquiry" : "other";
+  const urgent = wordList(SETTINGS.urgentWords).some(w => hasWord(text, w));
+  // Money taken or a refund asked for is always urgent.
+  const moneyIssue = best === "payment" && wordList("انخصم, خصموا, انسحب, سحبوا, استرداد, استرجاع, رجعوا فلوسي, refund, charged").some(w => hasWord(text, w));
+  const priority = best === "complaint" || moneyIssue || (urgent && ["payment", "booking"].includes(best)) || (/!{2,}/.test(pool) && best !== "inquiry" && best !== "other") ? "high" : "normal";
+  return { category: best, priority: priority, summary: matched.length ? "🔑 " + matched.slice(0, 3).join("، ") : "" };
+}
+
+// Keywords run 3 s after the last message; AI waits 20 s so a burst of short
+// messages is read together.
 function scheduleTriage(phone) {
-  if (!aiAvailable()) return;
+  if (!triageEnabled()) return;
   clearTimeout(aiTimers.get(phone));
-  aiTimers.set(phone, setTimeout(() => { aiTimers.delete(phone); triageConversation(phone).catch(e => console.error("AI triage error:", e.message)); }, 20000));
+  aiTimers.set(phone, setTimeout(() => { aiTimers.delete(phone); triageConversation(phone).catch(e => console.error("Triage error:", e.message)); }, aiAvailable() ? 20000 : 3000));
 }
 
 async function triageConversation(phone) {
-  if (!aiAvailable()) return;
+  if (!triageEnabled()) return;
   const [[conv]] = await db.execute("SELECT ai_locked, ai_category, ai_priority, assigned_to FROM conversations WHERE phone = ?", [phone]);
   if (!conv || conv.ai_locked) return;
   const [rows] = await db.execute(
     "SELECT * FROM (SELECT id, sender, message, media_type, created_at FROM messages WHERE phone = ? ORDER BY id DESC LIMIT 20) t ORDER BY id ASC", [phone]);
   if (!rows.length) return;
+  const out = aiAvailable() ? await aiLabel(rows) : rulesLabel(rows);
+  await applyLabel(phone, conv, out);
+}
+
+async function aiLabel(rows) {
   const transcript = rows.map(m => {
     const who = m.sender === "customer" ? "CUSTOMER" : (m.sender === "bot" ? "AUTO-REPLY" : "AGENT");
     const txt = String(m.message || "").slice(0, 600) || (m.media_type ? "[" + m.media_type + "]" : "");
@@ -302,10 +367,16 @@ async function triageConversation(phone) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(20000)
   });
-  if (!r.ok) { console.error("AI triage HTTP", r.status, (await r.text()).slice(0, 200)); return; }
+  if (!r.ok) {
+    console.error("AI triage HTTP", r.status, (await r.text()).slice(0, 200));
+    return rulesLabel(rows); // fall back to keywords if the AI call fails
+  }
   const data = await r.json();
   const tool = (data.content || []).find(c => c.type === "tool_use");
-  const out = tool && tool.input ? tool.input : null;
+  return tool && tool.input ? tool.input : rulesLabel(rows);
+}
+
+async function applyLabel(phone, conv, out) {
   if (!out || !AI_CATEGORIES.includes(out.category)) return;
   const priority = out.priority === "high" ? "high" : "normal";
   const summary = String(out.summary || "").replace(/\s+/g, " ").trim().slice(0, 200);
@@ -1031,7 +1102,7 @@ app.post("/conversations/category", requireAuth, async (req, res) => {
   try {
     if (b.category === "auto") {
       await db.execute("UPDATE conversations SET ai_locked = 0 WHERE phone = ?", [phone]);
-      if (aiAvailable()) triageConversation(phone).catch(e => console.error("AI triage error:", e.message));
+      if (triageEnabled()) triageConversation(phone).catch(e => console.error("Triage error:", e.message));
     } else {
       if (!AI_CATEGORIES.includes(b.category)) return res.status(400).json({ error: "Invalid category" });
       const pr = b.priority === "high" ? "high" : (b.priority === "normal" ? "normal" : null);
@@ -1358,7 +1429,7 @@ app.get("/me", requireAuth, (req, res) => {
   res.json({
     username: req.agent.username, name: req.agent.name, role: req.agent.role,
     bookingLookup: !!process.env.BOOKING_API_URL, customerLookup: !!process.env.CUSTOMER_API_URL,
-    slaMinutes: SETTINGS.slaMinutes, openNow: isOpenNow(), ai: aiAvailable(), aiConfigured: !!process.env.ANTHROPIC_API_KEY
+    slaMinutes: SETTINGS.slaMinutes, openNow: isOpenNow(), ai: triageEnabled(), aiMode: aiAvailable() ? "ai" : "keywords", aiConfigured: !!process.env.ANTHROPIC_API_KEY
   });
 });
 
@@ -2012,4 +2083,4 @@ app.get("/dashboard", (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log("Glamly webhook running on port " + PORT));
-// v8.0 — AI triage. v7: phone notifications (installable app). v6: reports, business hours, ratings, full-text search, customer lookup, overdue flags
+// v8.1 — free keyword triage (AI optional). v7: phone notifications (installable app). v6: reports, business hours, ratings, full-text search, customer lookup, overdue flags

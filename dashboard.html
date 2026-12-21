@@ -480,8 +480,8 @@ var I18N={
   nMode:"وش يوصلني؟",nAll:"كل رسالة جديدة",nMine:"محادثاتي + اللي بدون موظفة",nEnable:"تفعيل الإشعارات",nDisable:"إيقاف",nTest:"إرسال إشعار تجربة",nTestSent:"أرسلنا إشعار تجربة لجوالك",nSaved:"تم تفعيل الإشعارات ✓",
   c_complaint:"شكوى",c_booking:"حجز",c_payment:"دفع واسترداد",c_inquiry:"استفسار",c_salon:"صالون",c_gift:"هدية",c_other:"أخرى",c_none:"بدون تصنيف",
   urgent:"عاجلة",allTypes:"كل الأنواع",aiT:"التصنيف",aiAuto:"🤖 تصنيف تلقائي",aiManual:"✋ صنّفتوه يدوياً",backToAi:"رجّعيه للتصنيف التلقائي",priority:"الأولوية",normalP:"عادية",
-  aiSettings:"التصنيف الذكي (AI)",aiOn:"صنّفي المحادثات تلقائياً بالذكاء الاصطناعي",aiNoKey:"غير مفعّل: أضيفي ANTHROPIC_API_KEY في Railway ← Variables.",aiKeyOk:"المفتاح موجود ✓",
-  aiHint:"يقرأ آخر رسائل المحادثة بعد كل رسالة جديدة من العميلة ويحط النوع والأولوية وملخص. ما يرسل أي شي للعميلة.",routing:"تعيين تلقائي حسب النوع",noRoute:"بدون تعيين",
+  aiSettings:"التصنيف التلقائي",aiOn:"صنّفي المحادثات تلقائياً",aiNoKey:"يشتغل بالكلمات المفتاحية (مجاني). عدّلي الكلمات تحت حسب اللي تكتبه عميلاتكم.",aiKeyOk:"يشتغل بالذكاء الاصطناعي ✓ (الكلمات المفتاحية احتياط إذا تعطل)",
+  aiHint:"بعد كل رسالة جديدة من العميلة يحط النوع والأولوية. ما يرسل أي شي للعميلة.",kwT:"الكلمات المفتاحية",kwHint:"افصلي بين الكلمات بفاصلة. ما يفرق بين أ/ا وة/ه. لو الرسالة فيها كلمات من أكثر من نوع، ياخذ النوع اللي له كلمات أكثر.",urgentL:"كلمات تخلي محادثة الحجز أو الدفع عاجلة",routing:"تعيين تلقائي حسب النوع",noRoute:"بدون تعيين",
   byCategory:"أنواع المحادثات",aiPending:"…"},
  en:{supportDash:"Support dashboard",support:"Support",username:"Username",password:"Password",signIn:"Sign in",
   wrongLogin:"Wrong username or password",tooMany:"Too many attempts, try again later",search:"Search",searchPh:"Search name, number or message",
@@ -528,8 +528,8 @@ var I18N={
   nMode:"Notify me about",nAll:"Every new message",nMine:"My chats + unassigned",nEnable:"Turn on notifications",nDisable:"Turn off",nTest:"Send a test",nTestSent:"Test notification sent to your phone",nSaved:"Notifications turned on ✓",
   c_complaint:"Complaint",c_booking:"Booking",c_payment:"Payment & refund",c_inquiry:"Question",c_salon:"Salon",c_gift:"Gift",c_other:"Other",c_none:"Unlabeled",
   urgent:"Urgent",allTypes:"All types",aiT:"Category",aiAuto:"🤖 Labeled by AI",aiManual:"✋ Set by hand",backToAi:"Hand back to AI",priority:"Priority",normalP:"Normal",
-  aiSettings:"Smart triage (AI)",aiOn:"Label chats automatically with AI",aiNoKey:"Off: add ANTHROPIC_API_KEY in Railway → Variables.",aiKeyOk:"Key found ✓",
-  aiHint:"After each new customer message it reads the recent chat and sets type, priority and a summary. Nothing is sent to the customer.",routing:"Auto-assign by type",noRoute:"Don't assign",
+  aiSettings:"Auto-labelling",aiOn:"Label chats automatically",aiNoKey:"Running on keywords (free). Edit the words below to match how your customers write.",aiKeyOk:"Running on AI ✓ (keywords are the fallback)",
+  aiHint:"Sets type and priority after each new customer message. Nothing is sent to the customer.",kwT:"Keywords",kwHint:"Separate words with commas. أ/ا and ة/ه are treated the same. If a message matches several types, the one with more matches wins.",urgentL:"Words that make a booking or payment chat urgent",routing:"Auto-assign by type",noRoute:"Don't assign",
   byCategory:"Chat types",aiPending:"…"}
 };
 var uiLang=lsGet("glamly_ui_lang")||"ar";
@@ -745,7 +745,7 @@ function renderList(){
     return '<div class="conv'+(c.phone===S.active?" on":"")+(c.unread?" unread":"")+(isLate(c)?" late":"")+(c.priority==="high"&&c.status!=="resolved"?" urgent":"")+'" data-phone="'+esc(c.phone)+'">'+
       '<span class="avatar lg">'+esc(initials(c.name,c.phone))+'</span>'+
       '<div class="conv-body"><div class="conv-top"><span class="conv-name'+(c.name?"":" ltr")+'">'+esc(displayName(c))+'</span><span class="conv-time">'+esc(listTime(c.lastTime))+'</span></div>'+
-      '<div class="conv-top"><div class="conv-prev" style="flex:1">'+esc(previewText(c))+'</div>'+(c.unread?'<span class="unread-dot">'+c.unread+'</span>':"")+'</div>'+hit+(c.summary&&!hit?'<div class="ai-sum"><b>🤖</b> '+esc(c.summary)+'</div>':"")+
+      '<div class="conv-top"><div class="conv-prev" style="flex:1">'+esc(previewText(c))+'</div>'+(c.unread?'<span class="unread-dot">'+c.unread+'</span>':"")+'</div>'+hit+(c.summary&&!hit?'<div class="ai-sum">'+(c.summary.indexOf("🔑")===0?"":"<b>🤖</b> ")+esc(c.summary)+'</div>':"")+
       '<div class="conv-meta"><span class="pill '+esc(c.status)+'">'+esc(t(c.status))+'</span>'+catPill(c)+late+who+rate+tags+'</div></div></div>';
   }).join("");
 }
@@ -841,7 +841,7 @@ function renderInfo(force){
     (c.lastRating?'<div class="kv"><span>'+esc(t("lastRating"))+'</span><span class="stars">'+"★".repeat(c.lastRating)+"☆".repeat(5-c.lastRating)+'</span></div>':"")+
     (c.awaitingRating?'<div class="kv"><span></span><span class="pill rate">'+esc(t("awaitingRating"))+'</span></div>':"")+'</div></div>'+
     '<div class="info-sec"><h4>'+esc(t("aiT"))+'</h4>'+
-      (c.summary?'<div style="font-size:13px;line-height:1.6;margin-bottom:10px;unicode-bidi:plaintext">🤖 '+esc(c.summary)+'</div>':"")+
+      (c.summary?'<div style="font-size:13px;line-height:1.6;margin-bottom:10px;unicode-bidi:plaintext">'+(c.summary.indexOf("🔑")===0?"":"🤖 ")+esc(c.summary)+'</div>':"")+
       '<div class="grid2" style="grid-template-columns:1fr 1fr"><select class="select" id="catSel"><option value="">'+esc(t("c_none"))+'</option>'+CATS.map(function(k){return '<option value="'+k+'"'+(c.category===k?" selected":"")+'>'+CAT_ICON[k]+" "+esc(t("c_"+k))+'</option>';}).join("")+'</select>'+
       '<select class="select" id="priSel"><option value="normal"'+(c.priority!=="high"?" selected":"")+'>'+esc(t("normalP"))+'</option><option value="high"'+(c.priority==="high"?" selected":"")+'>🔴 '+esc(t("urgent"))+'</option></select></div>'+
       '<div class="note" style="margin-top:8px">'+esc(c.categoryLocked?t("aiManual"):(c.category?t("aiAuto"):""))+(c.categoryLocked&&S.me.ai?' · <a href="#" id="backAi" style="color:var(--brand)">'+esc(t("backToAi"))+'</a>':"")+'</div></div>'+
@@ -1181,12 +1181,16 @@ function openSettings(){
       '<div class="field"><label class="label">'+esc(t("workDays"))+'</label><div class="days" id="stDays">'+dn.map(function(n,i){return '<label><input type="checkbox" value="'+i+'"'+((st.hoursDays||[]).indexOf(i)!==-1?" checked":"")+'>'+esc(n)+'</label>';}).join("")+'</div></div>'+
       ta("stAwayAr",t("awayArL"),st.awayAr)+ta("stAwayEn",t("awayEnL"),st.awayEn)+'<div class="note">'+esc(t("phHint"))+'</div></div>'+
     '<div class="set-sec"><h4>🤖 '+esc(t("aiSettings"))+'</h4>'+
-      '<div class="status-line '+(st.aiConfigured?"ok":"bad")+'">'+esc(st.aiConfigured?t("aiKeyOk"):t("aiNoKey"))+'</div>'+
+      '<div class="status-line '+(st.aiConfigured?"ok":"")+'">'+esc(st.aiConfigured?t("aiKeyOk"):t("aiNoKey"))+'</div>'+
       '<label class="check"><input type="checkbox" id="stAi"'+(st.aiEnabled!==false?" checked":"")+'>'+esc(t("aiOn"))+'</label>'+
       '<div class="label" style="margin-top:6px">'+esc(t("routing"))+'</div>'+CATS.map(function(k){var cur=(st.aiRouting||{})[k]||"";
         return '<div class="route-row"><span>'+CAT_ICON[k]+" "+esc(t("c_"+k))+'</span><select class="select" data-route="'+k+'"><option value="">'+esc(t("noRoute"))+'</option>'+
           S.agents.filter(function(a){return a.active;}).map(function(a){return '<option value="'+esc(a.username)+'"'+(cur===a.username?" selected":"")+'>'+esc(a.name)+'</option>';}).join("")+'</select></div>';}).join("")+
-      '<div class="note">'+esc(t("aiHint"))+'</div></div>'+
+      '<div class="note">'+esc(t("aiHint"))+'</div>'+
+      '<details style="margin-top:12px"'+(st.aiConfigured?"":" open")+'><summary style="cursor:pointer;font-weight:600;font-size:13px">🔑 '+esc(t("kwT"))+'</summary><div style="margin-top:10px">'+
+      ["complaint","payment","booking","salon","gift","inquiry"].map(function(k){return '<div class="field"><label class="label">'+CAT_ICON[k]+" "+esc(t("c_"+k))+'</label><textarea class="textarea" rows="2" data-kw="'+k+'">'+esc(((st.keywords||{})[k])||"")+'</textarea></div>';}).join("")+
+      '<div class="field"><label class="label">🔴 '+esc(t("urgentL"))+'</label><textarea class="textarea" rows="2" id="stUrgent">'+esc(st.urgentWords||"")+'</textarea></div>'+
+      '<div class="note">'+esc(t("kwHint"))+'</div></div></details></div>'+
     '<div class="set-sec"><h4>★ '+esc(t("ratingT"))+'</h4>'+
       '<label class="check"><input type="checkbox" id="stRating"'+(st.ratingEnabled?" checked":"")+'>'+esc(t("ratingOn"))+'</label>'+
       ta("stAskAr",t("askArL"),st.ratingAskAr)+ta("stAskEn",t("askEnL"),st.ratingAskEn)+
@@ -1199,6 +1203,8 @@ function openSettings(){
         awayAr:$("stAwayAr").value,awayEn:$("stAwayEn").value,ratingEnabled:$("stRating").checked,
         ratingAskAr:$("stAskAr").value,ratingAskEn:$("stAskEn").value,ratingThanksAr:$("stThxAr").value,ratingThanksEn:$("stThxEn").value,aiEnabled:$("stAi").checked,aiRouting:{}};
       [].slice.call(bg.querySelectorAll("[data-route]")).forEach(function(sel){if(sel.value)payload.aiRouting[sel.getAttribute("data-route")]=sel.value;});
+      payload.keywords={};[].slice.call(bg.querySelectorAll("[data-kw]")).forEach(function(ta){payload.keywords[ta.getAttribute("data-kw")]=ta.value;});
+      payload.urgentWords=$("stUrgent").value;
       this.disabled=true;var btn=this;
       api("/settings",{body:payload}).then(function(x){S.settings=x;closeModal();toast(t("saved"));renderStats();renderTabs();renderList();})
         .catch(function(err){btn.disabled=false;toast(err.message||t("failed"),true);});
