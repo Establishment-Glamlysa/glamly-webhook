@@ -5,6 +5,7 @@ const mysql        = require("mysql2/promise");
 const jwt          = require("jsonwebtoken");
 const cookieParser = require("cookie-parser");
 const crypto       = require("crypto");
+const path         = require("path");
 
 // ---------------------------------------------------------------------------
 // Configuration — fail fast instead of falling back to insecure defaults.
@@ -152,6 +153,55 @@ async function connectDB() {
     await ensureColumn("conversations", "greeted_at DATETIME NULL");
     await ensureColumn("messages", "media_url VARCHAR(512)");
     await ensureColumn("messages", "media_type VARCHAR(100)");
+
+    // --- v5 dashboard additions ---------------------------------------------
+    // Each support agent has her own login. The DASHBOARD_PASSWORD still works
+    // as the owner/admin login (username "admin").
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS agents (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        username VARCHAR(50) UNIQUE NOT NULL,
+        name VARCHAR(100) NOT NULL,
+        password_hash VARCHAR(255) NOT NULL,
+        role VARCHAR(20) DEFAULT 'agent',
+        active TINYINT(1) DEFAULT 1,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    // Saved replies agents can insert with one click (or by typing "/").
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS quick_replies (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        lang VARCHAR(5) DEFAULT 'ar',
+        title VARCHAR(100) NOT NULL,
+        body TEXT NOT NULL,
+        created_by VARCHAR(100),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await ensureColumn("conversations", "customer_name VARCHAR(100) NULL");
+    await ensureColumn("conversations", "notes TEXT NULL");
+    await ensureColumn("conversations", "tags VARCHAR(255) NULL");
+    await ensureColumn("conversations", "last_read_id INT DEFAULT 0");
+    await ensureColumn("messages", "agent_name VARCHAR(100) NULL");
+
+    // Seed the quick replies the old dashboard had hard-coded, once.
+    const [[qrCount]] = await db.execute("SELECT COUNT(*) AS n FROM quick_replies");
+    if (qrCount.n === 0) {
+      const seed = [
+        ["ar", "رقم الحجز", "من فضلك أرسلي رقم حجزك حتى أقدر أساعدك 💜"],
+        ["ar", "سياسة الإلغاء", "الإلغاء قبل 24 ساعة من الموعد يحصل على استرداد كامل."],
+        ["ar", "مدة الاسترداد", "سيتم استرداد المبلغ خلال 3-5 أيام عمل لنفس وسيلة الدفع."],
+        ["ar", "شكر", "شكراً لاختيارك قلاملي 💜"],
+        ["en", "Booking ID", "Please share your booking ID so I can help you 💜"],
+        ["en", "Cancellation policy", "Cancellations made 24 hours before the appointment are fully refunded."],
+        ["en", "Refund time", "Your refund will be processed within 3-5 business days to your original payment method."],
+        ["en", "Thanks", "Thank you for choosing Glamly 💜"]
+      ];
+      for (const r of seed) {
+        await db.execute("INSERT INTO quick_replies (lang, title, body, created_by) VALUES (?, ?, ?, 'system')", r);
+      }
+    }
     console.log("Database connected!");
   } catch (err) {
     console.error("Database connection failed:", err.message);
@@ -163,15 +213,51 @@ connectDB();
 // ---------------------------------------------------------------------------
 // Auth middleware
 // ---------------------------------------------------------------------------
-function requireAuth(req, res, next) {
+// Password hashing for agent logins (scrypt, built into Node — no new package).
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(String(password), salt, 64).toString("hex");
+  return salt + ":" + hash;
+}
+function verifyPassword(password, stored) {
+  const parts = String(stored || "").split(":");
+  if (parts.length !== 2) return false;
+  const hash = crypto.scryptSync(String(password), parts[0], 64);
+  const expected = Buffer.from(parts[1], "hex");
+  return expected.length === hash.length && crypto.timingSafeEqual(hash, expected);
+}
+
+// Verifies the login token and loads who is signed in into req.agent.
+// Agents who were deactivated are signed out on their next request.
+async function requireAuth(req, res, next) {
   const token = req.cookies.token || req.headers.authorization?.split(" ")[1];
   if (!token) return res.status(401).json({ error: "Unauthorized" });
+  let payload;
   try {
-    jwt.verify(token, JWT_SECRET);
-    next();
+    payload = jwt.verify(token, JWT_SECRET);
   } catch {
-    res.status(401).json({ error: "Invalid token" });
+    return res.status(401).json({ error: "Invalid token" });
   }
+  // Tokens from the old dashboard carry no username — ask them to sign in again.
+  if (!payload || !payload.username) return res.status(401).json({ error: "Please sign in again" });
+  if (payload.username === "admin" && payload.uid === 0) {
+    req.agent = { uid: 0, username: "admin", name: process.env.ADMIN_NAME || "Admin", role: "admin" };
+    return next();
+  }
+  try {
+    const [rows] = await db.execute("SELECT id, username, name, role, active FROM agents WHERE id = ?", [payload.uid]);
+    if (!rows.length || !rows[0].active) return res.status(401).json({ error: "Account disabled" });
+    req.agent = { uid: rows[0].id, username: rows[0].username, name: rows[0].name, role: rows[0].role === "admin" ? "admin" : "agent" };
+    next();
+  } catch (err) {
+    console.error("Auth error:", err.message);
+    res.status(500).json({ error: "Auth failed" });
+  }
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.agent || req.agent.role !== "admin") return res.status(403).json({ error: "Admins only" });
+  next();
 }
 
 // API-key auth for server-to-server endpoints (gift sending). Your app's
@@ -399,15 +485,34 @@ app.post("/webhook", (req, res, next) => {
 // ---------------------------------------------------------------------------
 // Dashboard auth
 // ---------------------------------------------------------------------------
-app.post("/login", loginLimiter, (req, res) => {
-  const { password } = req.body;
-  if (!password || !safeEqual(password, DASH_PASS)) {
+// Sign in with username + password. Username "admin" (or blank) with the
+// DASHBOARD_PASSWORD from Railway is the owner login and can manage agents.
+app.post("/login", loginLimiter, async (req, res) => {
+  const password = String((req.body && req.body.password) || "");
+  const username = String((req.body && req.body.username) || "").trim().toLowerCase();
+  const fail = () => {
     const rec = loginAttempts.get(req.ip);
     if (rec) rec.count++;
-    return res.status(401).json({ error: "Wrong password" });
+    return res.status(401).json({ error: "Wrong username or password" });
+  };
+  if (!password) return fail();
+  let payload = null;
+  if (!username || username === "admin") {
+    if (safeEqual(password, DASH_PASS)) payload = { uid: 0, username: "admin" };
+  } else {
+    try {
+      const [rows] = await db.execute("SELECT id, username, password_hash, active FROM agents WHERE username = ?", [username]);
+      if (rows.length && rows[0].active && verifyPassword(password, rows[0].password_hash)) {
+        payload = { uid: rows[0].id, username: rows[0].username };
+      }
+    } catch (err) {
+      console.error("Login error:", err.message);
+      return res.status(500).json({ error: "Login failed" });
+    }
   }
+  if (!payload) return fail();
   loginAttempts.delete(req.ip);
-  const token = jwt.sign({ role: "agent" }, JWT_SECRET, { expiresIn: "24h" });
+  const token = jwt.sign(payload, JWT_SECRET, { expiresIn: "24h" });
   res.cookie("token", token, {
     httpOnly: true,
     secure: IS_PROD,
@@ -471,35 +576,124 @@ async function notifyAgents(from, preview) {
 // ---------------------------------------------------------------------------
 // Conversations — two fixed queries instead of one query per conversation.
 // ---------------------------------------------------------------------------
+// The list only carries each chat's last message, unread count and how long
+// since the customer last wrote (for WhatsApp's 24-hour window). Messages are
+// loaded per chat when it is opened, so the list stays fast as history grows.
 app.get("/conversations", requireAuth, async (req, res) => {
   try {
-    const [convs] = await db.execute("SELECT * FROM conversations ORDER BY last_seen DESC");
-    const [msgs]  = await db.execute("SELECT id, phone, sender, message, media_url, media_type, created_at FROM messages ORDER BY created_at ASC, id ASC");
-    const byPhone = {};
-    for (const m of msgs) {
-      (byPhone[m.phone] = byPhone[m.phone] || []).push({
-        id:        m.id,
-        from:      m.sender,
-        message:   m.message,
-        time:      m.created_at,
-        hasMedia:  !!m.media_url,
-        mediaType: m.media_type
-      });
-    }
-    const result = {};
-    for (const conv of convs) {
-      result[conv.phone] = {
-        status:     conv.status,
-        lang:       conv.lang || "ar",
-        assignedTo: conv.assigned_to,
-        lastSeen:   conv.last_seen,
-        messages:   byPhone[conv.phone] || []
-      };
-    }
-    res.json(result);
+    const [rows] = await db.execute(`
+      SELECT c.phone, c.status, c.lang, c.assigned_to, c.customer_name, c.notes, c.tags,
+             c.last_seen, c.created_at,
+             lm.message AS last_message, lm.sender AS last_sender, lm.media_type AS last_media,
+             lm.created_at AS last_time,
+             (SELECT COUNT(*) FROM messages u WHERE u.phone = c.phone AND u.sender = 'customer' AND u.id > IFNULL(c.last_read_id, 0)) AS unread,
+             TIMESTAMPDIFF(SECOND, (SELECT MAX(lc.created_at) FROM messages lc WHERE lc.phone = c.phone AND lc.sender = 'customer'), NOW()) AS secs_since_customer
+      FROM conversations c
+      LEFT JOIN messages lm ON lm.id = (SELECT MAX(id) FROM messages WHERE phone = c.phone)
+      ORDER BY c.last_seen DESC
+    `);
+    res.json(rows.map(r => ({
+      phone:             r.phone,
+      status:            r.status,
+      lang:              r.lang || "ar",
+      assignedTo:        r.assigned_to || null,
+      name:              r.customer_name || "",
+      notes:             r.notes || "",
+      tags:              r.tags || "",
+      lastSeen:          r.last_seen,
+      lastMessage:       r.last_message || "",
+      lastSender:        r.last_sender || null,
+      lastMedia:         r.last_media || null,
+      lastTime:          r.last_time || r.last_seen,
+      unread:            Number(r.unread) || 0,
+      secsSinceCustomer: r.secs_since_customer == null ? null : Number(r.secs_since_customer)
+    })));
   } catch (err) {
     console.error("Conversations error:", err.message);
     res.status(500).json({ error: "Failed to load conversations" });
+  }
+});
+
+// Full message history for one chat (latest 500).
+app.get("/conversations/messages", requireAuth, async (req, res) => {
+  const phone = String(req.query.phone || "");
+  if (!phone) return res.status(400).json({ error: "Missing phone" });
+  try {
+    const [rows] = await db.execute(
+      "SELECT * FROM (SELECT id, sender, message, media_url, media_type, agent_name, created_at FROM messages WHERE phone = ? ORDER BY id DESC LIMIT 500) t ORDER BY id ASC",
+      [phone]
+    );
+    res.json(rows.map(m => ({
+      id:        m.id,
+      from:      m.sender,
+      message:   m.message,
+      time:      m.created_at,
+      hasMedia:  !!m.media_url,
+      mediaType: m.media_type,
+      agentName: m.agent_name || null
+    })));
+  } catch (err) {
+    console.error("Messages error:", err.message);
+    res.status(500).json({ error: "Failed to load messages" });
+  }
+});
+
+// Mark everything in a chat as read (clears the unread badge for everyone).
+app.post("/conversations/read", requireAuth, async (req, res) => {
+  const phone = String((req.body && req.body.number) || "");
+  if (!phone) return res.status(400).json({ error: "Missing conversation" });
+  try {
+    await db.execute(
+      "UPDATE conversations SET last_read_id = (SELECT IFNULL(MAX(id), 0) FROM messages WHERE phone = ?) WHERE phone = ?",
+      [phone, phone]
+    );
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Read error:", err.message);
+    res.status(500).json({ error: "Failed to update" });
+  }
+});
+
+// Customer name, internal notes and tags (never sent to the customer).
+app.post("/conversations/update", requireAuth, async (req, res) => {
+  const b = req.body || {};
+  const phone = String(b.number || "");
+  if (!phone) return res.status(400).json({ error: "Missing conversation" });
+  const sets = [], vals = [];
+  if (b.name !== undefined)  { sets.push("customer_name = ?"); vals.push(String(b.name).trim().slice(0, 100) || null); }
+  if (b.notes !== undefined) { sets.push("notes = ?");         vals.push(String(b.notes).slice(0, 5000) || null); }
+  if (b.tags !== undefined)  {
+    const tags = String(b.tags).split(",").map(t => t.trim()).filter(Boolean).slice(0, 10).join(",").slice(0, 255);
+    sets.push("tags = ?"); vals.push(tags || null);
+  }
+  if (!sets.length) return res.status(400).json({ error: "Nothing to update" });
+  try {
+    vals.push(phone);
+    await db.execute("UPDATE conversations SET " + sets.join(", ") + " WHERE phone = ?", vals);
+    broadcast();
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Update error:", err.message);
+    res.status(500).json({ error: "Failed to save" });
+  }
+});
+
+// Assign a chat to an agent (username), or unassign with null.
+app.post("/assign", requireAuth, async (req, res) => {
+  const phone = String((req.body && req.body.number) || "");
+  const who = req.body && req.body.username ? String(req.body.username) : null;
+  if (!phone) return res.status(400).json({ error: "Missing conversation" });
+  try {
+    if (who && who !== "admin") {
+      const [rows] = await db.execute("SELECT id FROM agents WHERE username = ? AND active = 1", [who]);
+      if (!rows.length) return res.status(400).json({ error: "Unknown agent" });
+    }
+    await db.execute("UPDATE conversations SET assigned_to = ? WHERE phone = ?", [who, phone]);
+    broadcast();
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Assign error:", err.message);
+    res.status(500).json({ error: "Failed to assign" });
   }
 });
 
@@ -561,14 +755,15 @@ app.post("/reply", requireAuth, async (req, res) => {
     if (mediaId) payload.mediaUrl = [PUBLIC_BASE_URL + "/file/" + mediaId];
     await client.messages.create(payload);
     await db.execute(
-      "INSERT INTO messages (phone, sender, message) VALUES (?, 'agent', ?)",
-      [fullNumber, (mediaId ? "📎 [file] " : "") + text]
+      "INSERT INTO messages (phone, sender, message, agent_name) VALUES (?, 'agent', ?, ?)",
+      [fullNumber, (mediaId ? "📎 [file] " : "") + text, req.agent.name]
     );
-    // Replying keeps the conversation active ('agent'); agents mark it
-    // resolved explicitly via the dashboard button.
+    // Replying keeps the conversation active ('agent'), marks it read, and
+    // assigns it to whoever replied if nobody owns it yet.
     await db.execute(
-      "UPDATE conversations SET status = 'agent', last_seen = NOW() WHERE phone = ?",
-      [fullNumber]
+      "UPDATE conversations SET status = 'agent', last_seen = NOW(), assigned_to = IFNULL(assigned_to, ?), " +
+      "last_read_id = (SELECT m.mx FROM (SELECT IFNULL(MAX(id), 0) AS mx FROM messages WHERE phone = ?) m) WHERE phone = ?",
+      [req.agent.username, fullNumber, fullNumber]
     );
     broadcast();
     res.json({ success: true });
@@ -635,12 +830,12 @@ app.post("/send-template", requireAuth, async (req, res) => {
   try {
     await client.messages.create({ from: fromNumber, to: fullNumber, contentSid: tpl.sid });
     await db.execute(
-      "INSERT INTO messages (phone, sender, message) VALUES (?, 'agent', ?)",
-      [fullNumber, "[template sent: " + tpl.label + "]"]
+      "INSERT INTO messages (phone, sender, message, agent_name) VALUES (?, 'agent', ?, ?)",
+      [fullNumber, "[template sent: " + tpl.label + "]", req.agent.name]
     );
     await db.execute(
-      "UPDATE conversations SET status = 'agent', last_seen = NOW() WHERE phone = ?",
-      [fullNumber]
+      "UPDATE conversations SET status = 'agent', last_seen = NOW(), assigned_to = IFNULL(assigned_to, ?) WHERE phone = ?",
+      [req.agent.username, fullNumber]
     );
     broadcast();
     res.json({ success: true });
@@ -666,13 +861,14 @@ app.post("/start-chat", requireAuth, async (req, res) => {
     // greeted_at is stamped so the auto-greeting never fires on their reply —
     // we already started the conversation ourselves.
     await db.execute(
-      "INSERT INTO conversations (phone, status, lang, greeted_at, last_seen) VALUES (?, 'agent', ?, NOW(), NOW()) " +
-      "ON DUPLICATE KEY UPDATE status = 'agent', lang = VALUES(lang), greeted_at = NOW(), last_seen = NOW()",
-      [fullNumber, lang]
+      "INSERT INTO conversations (phone, status, lang, greeted_at, last_seen, assigned_to, customer_name) VALUES (?, 'agent', ?, NOW(), NOW(), ?, ?) " +
+      "ON DUPLICATE KEY UPDATE status = 'agent', lang = VALUES(lang), greeted_at = NOW(), last_seen = NOW(), " +
+      "assigned_to = IFNULL(assigned_to, VALUES(assigned_to)), customer_name = IFNULL(VALUES(customer_name), customer_name)",
+      [fullNumber, lang, req.agent.username, String(req.body.name || "").trim().slice(0, 100) || null]
     );
     await db.execute(
-      "INSERT INTO messages (phone, sender, message) VALUES (?, 'agent', ?)",
-      [fullNumber, "[conversation started — " + tpl.label + "]"]
+      "INSERT INTO messages (phone, sender, message, agent_name) VALUES (?, 'agent', ?, ?)",
+      [fullNumber, "[conversation started — " + tpl.label + "]", req.agent.name]
     );
     broadcast();
     res.json({ success: true, phone: fullNumber });
@@ -725,7 +921,7 @@ app.post("/status", requireAuth, async (req, res) => {
 
 // Permanently delete a conversation and its messages. There is no undo, so
 // the dashboard asks for confirmation before calling this.
-app.post("/delete-chat", requireAuth, async (req, res) => {
+app.post("/delete-chat", requireAuth, requireAdmin, async (req, res) => {
   const { number } = req.body;
   if (!number || typeof number !== "string") {
     return res.status(400).json({ error: "Invalid conversation" });
@@ -741,14 +937,146 @@ app.post("/delete-chat", requireAuth, async (req, res) => {
   }
 });
 
+// Booking lookup. Reads a booking from the main Glamly backend (Laravel) when
+// these Railway variables are set:
+//   BOOKING_API_URL = https://api.glamlysa.com/api/support/bookings/{id}
+//   BOOKING_API_KEY = a long random string the Laravel endpoint checks
+// The Laravel side returns JSON for that booking; whatever fields it returns
+// are shown in the dashboard. Until then the dashboard says it is not connected.
 app.get("/booking/:id", requireAuth, async (req, res) => {
-  res.json({
-    id:       req.params.id,
-    customer: "Connect to your Glamly database",
-    service:  "to show real booking data",
-    date:     "here",
-    status:   "pending"
-  });
+  const id = String(req.params.id || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) return res.status(400).json({ error: "Invalid booking ID" });
+  const tpl = process.env.BOOKING_API_URL || "";
+  if (!tpl) return res.json({ configured: false });
+  try {
+    const url = tpl.includes("{id}") ? tpl.replace("{id}", encodeURIComponent(id)) : tpl.replace(/\/$/, "") + "/" + encodeURIComponent(id);
+    const upstream = await fetch(url, {
+      headers: { "X-API-Key": process.env.BOOKING_API_KEY || "", Accept: "application/json" },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (upstream.status === 404) return res.json({ configured: true, found: false });
+    if (!upstream.ok) return res.status(502).json({ error: "Booking service error (" + upstream.status + ")" });
+    const data = await upstream.json();
+    const booking = data && typeof data === "object" && data.data && typeof data.data === "object" ? data.data : data;
+    res.json({ configured: true, found: true, booking: booking });
+  } catch (err) {
+    console.error("Booking lookup error:", err.message);
+    res.status(502).json({ error: "Could not reach the booking service" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Who am I / agents (admin manages, everyone can list for assignment)
+// ---------------------------------------------------------------------------
+app.get("/me", requireAuth, (req, res) => {
+  res.json({ username: req.agent.username, name: req.agent.name, role: req.agent.role, bookingLookup: !!process.env.BOOKING_API_URL });
+});
+
+app.get("/agents", requireAuth, async (req, res) => {
+  try {
+    const [rows] = await db.execute("SELECT username, name, role, active, created_at FROM agents ORDER BY active DESC, name ASC");
+    const list = [{ username: "admin", name: process.env.ADMIN_NAME || "Admin", role: "admin", active: 1, builtIn: true }]
+      .concat(rows.map(r => ({ username: r.username, name: r.name, role: r.role, active: r.active ? 1 : 0, createdAt: r.created_at })));
+    res.json(list);
+  } catch (err) {
+    console.error("Agents error:", err.message);
+    res.status(500).json({ error: "Failed to load agents" });
+  }
+});
+
+app.post("/agents", requireAuth, requireAdmin, async (req, res) => {
+  const b = req.body || {};
+  const username = String(b.username || "").trim().toLowerCase();
+  const name = String(b.name || "").trim().slice(0, 100);
+  const password = String(b.password || "");
+  const role = b.role === "admin" ? "admin" : "agent";
+  if (!/^[a-z0-9._-]{3,30}$/.test(username) || username === "admin") return res.status(400).json({ error: "Username: 3-30 letters/numbers, no spaces" });
+  if (!name) return res.status(400).json({ error: "Name is required" });
+  if (password.length < 8) return res.status(400).json({ error: "Password must be at least 8 characters" });
+  try {
+    await db.execute("INSERT INTO agents (username, name, password_hash, role) VALUES (?, ?, ?, ?)", [username, name, hashPassword(password), role]);
+    res.json({ success: true });
+  } catch (err) {
+    if (err.code === "ER_DUP_ENTRY") return res.status(400).json({ error: "That username is taken" });
+    console.error("Create agent error:", err.message);
+    res.status(500).json({ error: "Failed to create agent" });
+  }
+});
+
+// Update name, role, password or active flag. Deactivating signs her out.
+app.post("/agents/update", requireAuth, requireAdmin, async (req, res) => {
+  const b = req.body || {};
+  const username = String(b.username || "").trim().toLowerCase();
+  if (!username || username === "admin") return res.status(400).json({ error: "Invalid agent" });
+  const sets = [], vals = [];
+  if (b.name !== undefined)     { const n = String(b.name).trim().slice(0, 100); if (!n) return res.status(400).json({ error: "Name is required" }); sets.push("name = ?"); vals.push(n); }
+  if (b.role !== undefined)     { sets.push("role = ?"); vals.push(b.role === "admin" ? "admin" : "agent"); }
+  if (b.active !== undefined)   { sets.push("active = ?"); vals.push(b.active ? 1 : 0); }
+  if (b.password !== undefined) { if (String(b.password).length < 8) return res.status(400).json({ error: "Password must be at least 8 characters" }); sets.push("password_hash = ?"); vals.push(hashPassword(b.password)); }
+  if (!sets.length) return res.status(400).json({ error: "Nothing to update" });
+  try {
+    vals.push(username);
+    const [r] = await db.execute("UPDATE agents SET " + sets.join(", ") + " WHERE username = ?", vals);
+    if (!r.affectedRows) return res.status(404).json({ error: "Agent not found" });
+    if (b.active === false || b.active === 0) await db.execute("UPDATE conversations SET assigned_to = NULL WHERE assigned_to = ?", [username]);
+    broadcast();
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Update agent error:", err.message);
+    res.status(500).json({ error: "Failed to update agent" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Quick replies — any agent can add; the creator or an admin can delete.
+// ---------------------------------------------------------------------------
+app.get("/quick-replies", requireAuth, async (req, res) => {
+  try {
+    const [rows] = await db.execute("SELECT id, lang, title, body, created_by FROM quick_replies ORDER BY lang, title");
+    res.json(rows.map(r => ({ id: r.id, lang: r.lang, title: r.title, body: r.body, createdBy: r.created_by })));
+  } catch (err) {
+    console.error("Quick replies error:", err.message);
+    res.status(500).json({ error: "Failed to load quick replies" });
+  }
+});
+
+app.post("/quick-replies", requireAuth, async (req, res) => {
+  const b = req.body || {};
+  const lang = b.lang === "en" ? "en" : "ar";
+  const title = String(b.title || "").trim().slice(0, 100);
+  const body = String(b.body || "").trim().slice(0, 1500);
+  if (!title || !body) return res.status(400).json({ error: "Title and text are required" });
+  try {
+    if (b.id) {
+      const [r] = await db.execute(
+        "UPDATE quick_replies SET lang = ?, title = ?, body = ? WHERE id = ? AND (created_by = ? OR ? = 'admin')",
+        [lang, title, body, Number(b.id), req.agent.username, req.agent.role]
+      );
+      if (!r.affectedRows) return res.status(403).json({ error: "You can only edit your own replies" });
+    } else {
+      await db.execute("INSERT INTO quick_replies (lang, title, body, created_by) VALUES (?, ?, ?, ?)", [lang, title, body, req.agent.username]);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Save quick reply error:", err.message);
+    res.status(500).json({ error: "Failed to save" });
+  }
+});
+
+app.post("/quick-replies/delete", requireAuth, async (req, res) => {
+  const id = Number((req.body && req.body.id) || 0);
+  if (!id) return res.status(400).json({ error: "Invalid reply" });
+  try {
+    const [r] = await db.execute(
+      "DELETE FROM quick_replies WHERE id = ? AND (created_by = ? OR ? = 'admin')",
+      [id, req.agent.username, req.agent.role]
+    );
+    if (!r.affectedRows) return res.status(403).json({ error: "You can only delete your own replies" });
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Delete quick reply error:", err.message);
+    res.status(500).json({ error: "Failed to delete" });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -987,546 +1315,20 @@ app.get("/gift/:code", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Dashboard
+// Dashboard page — lives in dashboard.html next to this file.
 // ---------------------------------------------------------------------------
+const DASHBOARD_FILE = path.join(__dirname, "dashboard.html");
 app.get("/dashboard", (req, res) => {
-  const html = [
-    "<!DOCTYPE html>",
-    "<html lang=\"en\">",
-    "<head>",
-    "<meta charset=\"UTF-8\">",
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
-    "<title>Glamly Support</title>",
-    "<style>",
-    "*{margin:0;padding:0;box-sizing:border-box}",
-    "body{font-family:sans-serif;background:#f0eef8;height:100vh;overflow:hidden;display:flex;flex-direction:column}",
-    ".login-screen{display:flex;align-items:center;justify-content:center;height:100vh;background:#1E1040}",
-    ".login-box{background:#2D1B6E;padding:40px;border-radius:16px;width:320px;text-align:center}",
-    ".login-box h2{color:#E8DEFF;font-size:22px;margin-bottom:6px}",
-    ".login-box p{color:#9F7FEA;font-size:13px;margin-bottom:24px}",
-    ".login-box input{width:100%;padding:10px 14px;border-radius:8px;border:1px solid #534AB7;background:#1E1040;color:#E8DEFF;font-size:14px;outline:none;margin-bottom:12px}",
-    ".login-box button{width:100%;padding:11px;background:#C8A84B;color:#1A0E3D;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer}",
-    ".login-err{color:#F09595;font-size:12px;margin-top:8px}",
-    ".app{display:none;flex-direction:column;height:100vh}",
-    ".topbar{background:#1E1040;padding:10px 20px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}",
-    ".brand{color:#E8DEFF;font-size:16px;font-weight:600;letter-spacing:1px}",
-    ".top-right{display:flex;align-items:center;gap:12px}",
-    ".lang-toggle{display:flex;gap:4px}",
-    ".lang-btn{padding:4px 10px;border-radius:5px;font-size:12px;cursor:pointer;border:none;background:#3D2580;color:#B89FFF}",
-    ".lang-btn.active{background:#C8A84B;color:#1A0E3D;font-weight:600}",
-    ".logout-btn{padding:4px 12px;border-radius:5px;font-size:12px;cursor:pointer;border:none;background:#3D2580;color:#F09595}",
-    ".stats-bar{background:#2D1B6E;padding:8px 20px;display:flex;gap:24px;flex-shrink:0}",
-    ".stat{text-align:center}",
-    ".stat-n{font-size:20px;font-weight:600;color:#E8DEFF}",
-    ".stat-l{font-size:10px;color:#9F7FEA;margin-top:1px}",
-    ".main{display:flex;flex:1;overflow:hidden}",
-    ".sidebar{width:280px;background:#1A0D3B;display:flex;flex-direction:column;flex-shrink:0}",
-    ".filter-row{padding:8px 12px;display:flex;gap:5px;flex-wrap:wrap;border-bottom:1px solid #2D1B6E}",
-    ".f-btn{padding:4px 10px;border-radius:10px;font-size:11px;border:none;cursor:pointer;background:#2D1B6E;color:#9F7FEA}",
-    ".f-btn.active{background:#7F77DD;color:#EEEDFE}",
-    ".new-chat-row{padding:8px 12px;border-bottom:1px solid #2D1B6E}",
-    ".new-chat-btn{width:100%;padding:7px;border-radius:6px;border:none;background:#C8A84B;color:#1A0E3D;font-size:12px;font-weight:600;cursor:pointer}",
-    ".search-box{padding:8px 12px;border-bottom:1px solid #2D1B6E}",
-    ".search-box input{width:100%;padding:6px 10px;border-radius:6px;border:none;background:#2D1B6E;color:#E8DEFF;font-size:12px;outline:none}",
-    ".conv-list{flex:1;overflow-y:auto}",
-    ".conv-item{padding:10px 14px;border-bottom:1px solid #2D1B6E;cursor:pointer}",
-    ".conv-item:hover,.conv-item.active{background:#2D1B6E}",
-    ".conv-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:3px}",
-    ".conv-num{font-size:12px;font-weight:600;color:#E8DEFF}",
-    ".conv-time{font-size:10px;color:#534AB7}",
-    ".conv-prev{font-size:11px;color:#7C5FD4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
-    ".badge{display:inline-block;padding:1px 8px;border-radius:8px;font-size:10px;font-weight:500;margin-top:4px}",
-    ".badge.pending{background:#C8A84B22;color:#C8A84B;border:0.5px solid #C8A84B}",
-    ".badge.bot{background:#1D9E7522;color:#1D9E75;border:0.5px solid #1D9E75}",
-    ".badge.agent{background:#7F77DD22;color:#B89FFF;border:0.5px solid #7F77DD}",
-    ".badge.resolved{background:#534AB722;color:#9F7FEA;border:0.5px solid #534AB7}",
-    ".chat-area{flex:1;display:flex;flex-direction:column;background:#f0eef8}",
-    ".chat-head{padding:12px 18px;background:white;border-bottom:1px solid #eee;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}",
-    ".ch-left{display:flex;align-items:center;gap:10px}",
-    ".avatar{width:38px;height:38px;border-radius:50%;background:#EEEDFE;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;color:#534AB7;flex-shrink:0}",
-    ".ch-name{font-size:14px;font-weight:600;color:#1E1040}",
-    ".ch-sub{font-size:11px;color:#888;margin-top:1px}",
-    ".ch-actions{display:flex;gap:6px}",
-    ".act-btn{padding:5px 12px;border-radius:6px;font-size:12px;border:1px solid #ddd;background:white;color:#555;cursor:pointer}",
-    ".act-btn.success{background:#1D9E75;color:white;border-color:#1D9E75}",
-    ".act-btn.danger{color:#C0392B;border-color:#E8C3BE}",
-    ".messages{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:8px}",
-    ".msg-wrap{display:flex;flex-direction:column;max-width:65%}",
-    ".msg-wrap.right{align-self:flex-end;align-items:flex-end}",
-    ".msg-wrap.left{align-self:flex-start}",
-    ".msg{padding:9px 13px;border-radius:10px;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word}",
-    ".msg.customer{background:white;border:1px solid #eee;border-radius:10px 10px 10px 2px;color:#333}",
-    ".msg.bot{background:#EEEDFE;border-radius:10px 10px 2px 10px;color:#26215C}",
-    ".msg.agent{background:#2D1B6E;border-radius:10px 10px 2px 10px;color:#E8DEFF}",
-    ".msg-meta{font-size:10px;color:#aaa;margin-top:3px;padding:0 3px}",
-    ".booking-card{background:#EEEDFE;border:1px solid #AFA9EC;border-radius:10px;padding:12px 16px;margin:8px 0;font-size:13px;color:#26215C}",
-    ".booking-card h4{font-size:13px;font-weight:600;margin-bottom:8px;color:#3C3489}",
-    ".booking-card table{width:100%}",
-    ".booking-card td{padding:3px 0;font-size:12px}",
-    ".booking-card td:first-child{color:#534AB7;width:100px}",
-    ".quick-replies{padding:8px 16px;display:flex;gap:6px;flex-wrap:wrap;background:white;border-top:1px solid #eee;flex-shrink:0}",
-    ".qr-label{font-size:10px;color:#aaa;width:100%;margin-bottom:2px}",
-    ".qr{padding:5px 12px;border-radius:14px;font-size:11px;border:1px solid #ddd;background:white;color:#555;cursor:pointer;white-space:nowrap}",
-    ".reply-box{padding:10px 14px;border-top:1px solid #eee;display:flex;gap:8px;align-items:center;background:white;flex-shrink:0}",
-    ".reply-box textarea{flex:1;padding:8px 14px;border:1px solid #ddd;border-radius:10px;font-size:13px;background:#fafafa;color:#333;outline:none;resize:none;height:40px;font-family:sans-serif}",
-    ".attach-label{font-size:11px;color:#1D9E75;max-width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}",
-    ".send-btn{padding:8px 18px;background:#2D1B6E;color:#E8DEFF;border:none;border-radius:10px;font-size:13px;cursor:pointer}",
-    ".empty-state{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#aaa;gap:8px}",
-    "</style>",
-    "</head>",
-    "<body>",
-    "<div class=\"login-screen\" id=\"loginScreen\">",
-    "  <div class=\"login-box\">",
-    "    <h2>GLAMLY</h2>",
-    "    <p>Support Dashboard</p>",
-    "    <input type=\"password\" id=\"passInput\" placeholder=\"Password\" onkeydown=\"if(event.key==='Enter')doLogin()\">",
-    "    <button onclick=\"doLogin()\">Login</button>",
-    "    <div class=\"login-err\" id=\"loginErr\"></div>",
-    "  </div>",
-    "</div>",
-    "<div class=\"app\" id=\"app\">",
-    "  <div class=\"topbar\">",
-    "    <div class=\"brand\">GLAMLY Support</div>",
-    "    <div class=\"top-right\">",
-    "      <div class=\"lang-toggle\">",
-    "        <button class=\"lang-btn active\" onclick=\"setLang('en')\">EN</button>",
-    "        <button class=\"lang-btn\" onclick=\"setLang('ar')\">AR</button>",
-    "      </div>",
-    "      <button class=\"logout-btn\" onclick=\"doLogout()\">Logout</button>",
-    "    </div>",
-    "  </div>",
-    "  <div class=\"stats-bar\">",
-    "    <div class=\"stat\"><div class=\"stat-n\" id=\"s-total\">0</div><div class=\"stat-l\">Total</div></div>",
-    "    <div class=\"stat\"><div class=\"stat-n\" style=\"color:#C8A84B\" id=\"s-pending\">0</div><div class=\"stat-l\">Pending</div></div>",
-    "    <div class=\"stat\"><div class=\"stat-n\" style=\"color:#1D9E75\" id=\"s-bot\">0</div><div class=\"stat-l\">Bot</div></div>",
-    "    <div class=\"stat\"><div class=\"stat-n\" style=\"color:#9F7FEA\" id=\"s-resolved\">0</div><div class=\"stat-l\">Resolved</div></div>",
-    "  </div>",
-    "  <div class=\"main\">",
-    "    <div class=\"sidebar\">",
-    "      <div class=\"filter-row\">",
-    "        <button class=\"f-btn active\" onclick=\"setFilter('all',this)\">All</button>",
-    "        <button class=\"f-btn\" onclick=\"setFilter('pending',this)\">Pending</button>",
-    "        <button class=\"f-btn\" onclick=\"setFilter('agent',this)\">Agent</button>",
-    "        <button class=\"f-btn\" onclick=\"setFilter('bot',this)\">Bot</button>",
-    "        <button class=\"f-btn\" onclick=\"setFilter('resolved',this)\">Resolved</button>",
-    "      </div>",
-    "      <div class=\"new-chat-row\"><button class=\"new-chat-btn\" onclick=\"startNewChat()\">+ New chat</button></div>",
-    "      <div class=\"search-box\"><input id=\"searchInput\" placeholder=\"Search...\" oninput=\"renderList()\"></div>",
-    "      <div class=\"conv-list\" id=\"convList\"></div>",
-    "    </div>",
-    "    <div class=\"chat-area\" id=\"chatArea\">",
-    "      <div class=\"empty-state\"><p>Select a conversation</p></div>",
-    "    </div>",
-    "  </div>",
-    "</div>",
-    "<script>",
-    "var conversations={};",
-    "var activeNumber=null;",
-    "var currentFilter='all';",
-    "var currentLang='en';",
-    "var authToken=localStorage.getItem('glamly_token')||'';",
-    "var drafts={}; // unsent reply text per conversation, survives re-renders",
-    "var pendingAttachment=null; // file uploaded but not yet sent",
-    "var lastPendingCount=-1;",
-    "var eventSource=null;",
-    "",
-    "// Escape everything that goes into innerHTML — customer messages are",
-    "// attacker-controlled and would otherwise be stored XSS in this dashboard.",
-    "function esc(s){",
-    "  var d=document.createElement('div');",
-    "  d.textContent=(s==null?'':String(s));",
-    "  return d.innerHTML;",
-    "}",
-    "",
-    "var quickReplies={",
-    "  en:['Please share your booking ID so I can help you.','Cancellations made 24hrs before appointment are fully refunded.','Your refund will be processed within 3-5 business days.','Thank you for choosing Glamly!'],",
-    "  ar:['من فضلك أرسل رقم حجزك حتى أتمكن من مساعدتك.','الإلغاء قبل 24 ساعة من الموعد يحصل على استرداد كامل.','سيتم معالجة استرداد المبلغ خلال 3-5 أيام عمل.','شكراً لاختيارك Glamly!']",
-    "};",
-    "",
-    "function doLogin(){",
-    "  var pass=document.getElementById('passInput').value;",
-    "  fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pass})})",
-    "    .then(function(res){ return res.json(); })",
-    "    .then(function(data){",
-    "      if(data.success){",
-    "        authToken=data.token;",
-    "        localStorage.setItem('glamly_token',authToken);",
-    "        showApp();",
-    "      } else {",
-    "        document.getElementById('loginErr').textContent=data.error||'Wrong password';",
-    "      }",
-    "    });",
-    "}",
-    "",
-    "function doLogout(){",
-    "  if(eventSource){ eventSource.close(); eventSource=null; }",
-    "  fetch('/logout',{method:'POST'});",
-    "  authToken='';",
-    "  localStorage.removeItem('glamly_token');",
-    "  document.getElementById('app').style.display='none';",
-    "  document.getElementById('loginScreen').style.display='flex';",
-    "}",
-    "",
-    "function showApp(){",
-    "  document.getElementById('loginScreen').style.display='none';",
-    "  document.getElementById('app').style.display='flex';",
-    "  loadConversations();",
-    "  loadTemplates();",
-    "  initSSE();",
-    "  if(window.Notification && Notification.permission==='default') Notification.requestPermission();",
-    "}",
-    "",
-    "// Real-time: reload whenever the server broadcasts a change.",
-    "function initSSE(){",
-    "  if(eventSource) return;",
-    "  try{",
-    "    eventSource=new EventSource('/events');",
-    "    eventSource.onmessage=function(){ loadConversations(); };",
-    "  }catch(e){ /* polling fallback still runs */ }",
-    "}",
-    "",
-    "function playBeep(){",
-    "  try{",
-    "    var ctx=new (window.AudioContext||window.webkitAudioContext)();",
-    "    var o=ctx.createOscillator(); var g=ctx.createGain();",
-    "    o.connect(g); g.connect(ctx.destination);",
-    "    o.frequency.value=880; g.gain.value=0.08;",
-    "    o.start(); setTimeout(function(){ o.stop(); ctx.close(); },200);",
-    "  }catch(e){}",
-    "}",
-    "",
-    "function notifyNewPending(){",
-    "  playBeep();",
-    "  if(window.Notification && Notification.permission==='granted'){",
-    "    try{ new Notification('Glamly Support',{body:'New chat waiting for an agent'}); }catch(e){}",
-    "  }",
-    "}",
-    "",
-    "function authHeaders(){",
-    "  return {Authorization:'Bearer '+authToken,'Content-Type':'application/json'};",
-    "}",
-    "",
-    "function setLang(lang){",
-    "  currentLang=lang;",
-    "  var btns=document.querySelectorAll('.lang-btn');",
-    "  btns[0].classList.toggle('active', lang==='en');",
-    "  btns[1].classList.toggle('active', lang==='ar');",
-    "  renderList();",
-    "  if(activeNumber) openConversation(activeNumber);",
-    "}",
-    "",
-    "function setFilter(f,btn){",
-    "  currentFilter=f;",
-    "  document.querySelectorAll('.f-btn').forEach(function(b){ b.classList.remove('active'); });",
-    "  btn.classList.add('active');",
-    "  renderList();",
-    "}",
-    "",
-    "function timeAgo(iso){",
-    "  var d=Math.floor((Date.now()-new Date(iso))/1000);",
-    "  if(d<0) d=0;",
-    "  if(d<60) return d+'s';",
-    "  if(d<3600) return Math.floor(d/60)+'m';",
-    "  if(d<86400) return Math.floor(d/3600)+'h';",
-    "  return Math.floor(d/86400)+'d';",
-    "}",
-    "",
-    "var KNOWN_STATUSES=['pending','bot','agent','resolved'];",
-    "",
-    "function renderList(){",
-    "  var list=document.getElementById('convList');",
-    "  var search=document.getElementById('searchInput').value.toLowerCase();",
-    "  list.innerHTML='';",
-    "  var total=0,pending=0,bot=0,resolved=0;",
-    "  for(var number in conversations){",
-    "    var data=conversations[number];",
-    "    total++;",
-    "    if(data.status==='pending') pending++;",
-    "    else if(data.status==='bot') bot++;",
-    "    else if(data.status==='resolved') resolved++;",
-    "    if(currentFilter!=='all' && data.status!==currentFilter) continue;",
-    "    var last=data.messages[data.messages.length-1];",
-    "    var preview=last?(last.message||(last.hasMedia?'[Media]':'')).substring(0,40):'';",
-    "    if(search && number.indexOf(search)===-1 && preview.toLowerCase().indexOf(search)===-1) continue;",
-    "    var div=document.createElement('div');",
-    "    div.className='conv-item'+(number===activeNumber?' active':'');",
-    "    var statusClass=KNOWN_STATUSES.indexOf(data.status)!==-1?data.status:'bot';",
-    "    var badgeText=data.status==='pending'?'Pending':data.status==='bot'?'Bot':data.status==='agent'?'Agent':'Resolved';",
-    "    div.innerHTML='<div class=\"conv-top\"><span class=\"conv-num\">'+esc(number.replace('whatsapp:+',''))+'</span><span class=\"conv-time\">'+esc(timeAgo(data.lastSeen))+'</span></div><div class=\"conv-prev\">'+esc(preview)+'</div><span class=\"badge '+statusClass+'\">'+esc(badgeText)+'</span>';",
-    "    div.onclick=(function(num){ return function(){ openConversation(num); }; })(number);",
-    "    list.appendChild(div);",
-    "  }",
-    "  document.getElementById('s-total').textContent=total;",
-    "  document.getElementById('s-pending').textContent=pending;",
-    "  document.getElementById('s-bot').textContent=bot;",
-    "  document.getElementById('s-resolved').textContent=resolved;",
-    "  if(lastPendingCount>=0 && pending>lastPendingCount) notifyNewPending();",
-    "  lastPendingCount=pending;",
-    "}",
-    "",
-    "function openConversation(number){",
-    "  // Save the draft + focus state before the re-render wipes the textarea",
-    "  var prevInput=document.getElementById('replyInput');",
-    "  if(prevInput && activeNumber) drafts[activeNumber]=prevInput.value;",
-    "  var keepFocus=prevInput && document.activeElement===prevInput && activeNumber===number;",
-    "  var switchingChat=(activeNumber!==number);",
-    "  if(switchingChat) pendingAttachment=null;",
-    "  activeNumber=number;",
-    "  var data=conversations[number];",
-    "  var num=number.replace('whatsapp:+','');",
-    "",
-    "  var msgsHtml='';",
-    "  for(var i=0;i<data.messages.length;i++){",
-    "    var m=data.messages[i];",
-    "    var side=m.from==='customer'?'left':'right';",
-    "    var who=m.from==='customer'?'Customer':m.from==='bot'?'Bot':'Agent';",
-    "    var msgClass=m.from==='customer'?'customer':m.from==='bot'?'bot':'agent';",
-    "    var content='';",
-    "    if(m.hasMedia){",
-    "      var mt=m.mediaType||'';",
-    "      if(mt.indexOf('image/')===0) content+='<img src=\"/media/'+m.id+'\" style=\"max-width:200px;border-radius:8px;display:block;margin-bottom:4px\">';",
-    "      else if(mt.indexOf('audio/')===0) content+='<audio controls src=\"/media/'+m.id+'\" style=\"display:block;margin-bottom:4px;max-width:220px\"></audio>';",
-    "      else content+='<a href=\"/media/'+m.id+'\" target=\"_blank\">[Attachment]</a><br>';",
-    "    }",
-    "    content+=esc(m.message);",
-    "    msgsHtml += '<div class=\"msg-wrap '+side+'\"><div class=\"msg '+msgClass+'\">'+content+'</div><div class=\"msg-meta\">'+who+' - '+esc(new Date(m.time).toLocaleTimeString())+'</div></div>';",
-    "  }",
-    "",
-    "  var qrHtml='';",
-    "  var qrList=quickReplies[currentLang];",
-    "  for(var j=0;j<qrList.length;j++){",
-    "    qrHtml += '<button class=\"qr\" onclick=\"setReply(this.textContent)\">'+esc(qrList[j])+'</button>';",
-    "  }",
-    "",
-    "  document.getElementById('chatArea').innerHTML =",
-    "    '<div class=\"chat-head\"><div class=\"ch-left\"><div class=\"avatar\">'+esc(num.slice(-2))+'</div><div><div class=\"ch-name\">+'+esc(num)+'</div><div class=\"ch-sub\">Status: '+esc(data.status)+' | Lang: '+esc((data.lang||'ar').toUpperCase())+'</div></div></div>'+",
-    "    '<div class=\"ch-actions\"><button class=\"act-btn\" onclick=\"lookupBooking()\">Booking lookup</button><button class=\"act-btn success\" onclick=\"markResolved(\\''+esc(number)+'\\')\">Mark resolved</button><button class=\"act-btn danger\" onclick=\"deleteChat(\\''+esc(number)+'\\')\" title=\"Permanently delete this conversation\">Delete</button></div></div>'+",
-    "    '<div class=\"messages\" id=\"messages\">'+msgsHtml+'</div>'+",
-    "    '<div class=\"quick-replies\"><div class=\"qr-label\">Quick replies:</div>'+qrHtml+'</div>'+",
-    "    '<div class=\"reply-box\">'+",
-    "      '<input type=\"file\" id=\"fileInput\" style=\"display:none\" accept=\".pdf,.doc,.docx,.jpg,.jpeg,.png\" onchange=\"onFilePicked()\">'+",
-    "      '<button class=\"act-btn\" onclick=\"pickFile()\" title=\"Attach a file\">📎</button>'+",
-    "      '<span class=\"attach-label\" id=\"attachLabel\"></span>'+",
-    "      '<textarea id=\"replyInput\" placeholder=\"Type your reply...\" onkeydown=\"if(event.key===\\'Enter\\' && !event.shiftKey){event.preventDefault();sendReply();}\"></textarea>'+",
-    "      '<button class=\"act-btn\" onclick=\"sendTemplate()\" title=\"Use when the 24h WhatsApp window has closed\">Template</button>'+",
-    "      '<button class=\"send-btn\" onclick=\"sendReply()\">Send</button>'+",
-    "    '</div>';",
-    "",
-    "  // Restore the draft (and cursor) after the re-render",
-    "  var newInput=document.getElementById('replyInput');",
-    "  if(newInput){",
-    "    newInput.value=drafts[number]||'';",
-    "    if(keepFocus){ newInput.focus(); newInput.selectionStart=newInput.selectionEnd=newInput.value.length; }",
-    "  }",
-    "  var lbl=document.getElementById('attachLabel');",
-    "  if(lbl && pendingAttachment) lbl.textContent='📎 '+pendingAttachment.filename;",
-    "  document.getElementById('messages').scrollTop=99999;",
-    "  renderList();",
-    "}",
-    "",
-    "function pickFile(){",
-    "  var el=document.getElementById('fileInput');",
-    "  if(el) el.click();",
-    "}",
-    "",
-    "// Upload immediately on pick, then remember the id until Send is pressed.",
-    "function onFilePicked(){",
-    "  var el=document.getElementById('fileInput');",
-    "  var f=el.files[0];",
-    "  if(!f) return;",
-    "  if(f.size>4*1024*1024){ alert('File must be under 4MB'); el.value=''; return; }",
-    "  var lbl=document.getElementById('attachLabel');",
-    "  if(lbl) lbl.textContent='Uploading...';",
-    "  var r=new FileReader();",
-    "  r.onload=function(){",
-    "    var b64=String(r.result).split(',')[1];",
-    "    fetch('/upload',{method:'POST',headers:authHeaders(),body:JSON.stringify({filename:f.name,mime:f.type,dataBase64:b64})})",
-    "      .then(function(res){ return res.json(); })",
-    "      .then(function(d){",
-    "        var l=document.getElementById('attachLabel');",
-    "        if(d.error){ alert(d.error); if(l) l.textContent=''; return; }",
-    "        pendingAttachment={id:d.id,filename:d.filename};",
-    "        if(l) l.textContent='📎 '+d.filename;",
-    "      })",
-    "      .catch(function(){",
-    "        alert('Upload failed');",
-    "        var l=document.getElementById('attachLabel');",
-    "        if(l) l.textContent='';",
-    "      });",
-    "    el.value='';",
-    "  };",
-    "  r.readAsDataURL(f);",
-    "}",
-    "",
-    "function setReply(text){",
-    "  var i=document.getElementById('replyInput');",
-    "  if(i) i.value=text;",
-    "}",
-    "",
-    "function sendReply(){",
-    "  var input=document.getElementById('replyInput');",
-    "  var message=input.value.trim();",
-    "  if((!message && !pendingAttachment) || !activeNumber) return;",
-    "  var att=pendingAttachment;",
-    "  pendingAttachment=null;",
-    "  var lbl=document.getElementById('attachLabel');",
-    "  if(lbl) lbl.textContent='';",
-    "  input.value='';",
-    "  drafts[activeNumber]='';",
-    "  fetch('/reply',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:activeNumber.replace('whatsapp:+',''),message:message,mediaId:att?att.id:null})})",
-    "    .then(function(res){ return res.json(); })",
-    "    .then(function(data){",
-    "      if(data && data.error){",
-    "        alert(data.error);",
-    "        drafts[activeNumber]=message;",
-    "        pendingAttachment=att;",
-    "        var inp=document.getElementById('replyInput');",
-    "        if(inp) inp.value=message; // restore so the agent doesn't lose the draft",
-    "        var l2=document.getElementById('attachLabel');",
-    "        if(l2 && att) l2.textContent='📎 '+att.filename;",
-    "        return;",
-    "      }",
-    "      return loadConversations().then(function(){ openConversation(activeNumber); });",
-    "    })",
-    "    .catch(function(){",
-    "      alert('Failed to send message');",
-    "      drafts[activeNumber]=message;",
-    "      pendingAttachment=att;",
-    "      var inp=document.getElementById('replyInput');",
-    "      if(inp) inp.value=message;",
-    "    });",
-    "}",
-    "",
-    "// Templates configured in Railway, loaded once at login.",
-    "var templates=[];",
-    "function loadTemplates(){",
-    "  fetch('/templates',{headers:authHeaders()})",
-    "    .then(function(res){ return res.json(); })",
-    "    .then(function(list){ if(Array.isArray(list)) templates=list; })",
-    "    .catch(function(){});",
-    "}",
-    "",
-    "// Returns the chosen template id, or null if there is nothing to send",
-    "// or the user cancelled.",
-    "function chooseTemplate(){",
-    "  if(!templates.length){",
-    "    alert('No templates configured yet.\\n\\nAdd them in Railway: SUPPORT_TEMPLATE_SID_AR / _EN, or EXTRA_TEMPLATES.');",
-    "    return null;",
-    "  }",
-    "  if(templates.length===1) return templates[0].id;",
-    "  var lines='Which template?\\n\\n';",
-    "  for(var i=0;i<templates.length;i++) lines += (i+1)+') '+templates[i].label+'\\n';",
-    "  var pick=prompt(lines+'\\nType the number:');",
-    "  if(!pick) return null;",
-    "  var n=parseInt(pick,10);",
-    "  if(!n || n<1 || n>templates.length){ alert('Not a valid choice.'); return null; }",
-    "  return templates[n-1].id;",
-    "}",
-    "",
-    "// Open a conversation with a number that has never messaged us.",
-    "// WhatsApp requires an approved template for the first message.",
-    "function startNewChat(){",
-    "  var raw=prompt('Enter the number with country code, e.g. 9665XXXXXXXX:');",
-    "  if(!raw) return;",
-    "  var digits=raw.replace(/[^0-9]/g,'');",
-    "  if(digits.length>=9 && digits.charAt(0)==='0') digits=digits.substring(1);",
-    "  if(digits.length===9 && digits.charAt(0)==='5') digits='966'+digits;",
-    "  if(digits.length<10 || digits.length>15){ alert('That does not look like a valid number.'); return; }",
-    "  var tplId=chooseTemplate();",
-    "  if(!tplId) return;",
-    "  fetch('/start-chat',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:digits,templateId:tplId})})",
-    "    .then(function(res){ return res.json(); })",
-    "    .then(function(data){",
-    "      if(data && data.error){ alert(data.error); return; }",
-    "      return loadConversations().then(function(){",
-    "        if(data && data.phone && conversations[data.phone]) openConversation(data.phone);",
-    "      });",
-    "    })",
-    "    .catch(function(){ alert('Failed to start the conversation'); });",
-    "}",
-    "",
-    "// Send any approved template to the open chat — also the way to reach",
-    "// someone after the 24h WhatsApp window has closed.",
-    "function sendTemplate(){",
-    "  if(!activeNumber) return;",
-    "  var tplId=chooseTemplate();",
-    "  if(!tplId) return;",
-    "  fetch('/send-template',{method:'POST',headers:authHeaders(),body:JSON.stringify({to:activeNumber.replace('whatsapp:+',''),templateId:tplId})})",
-    "    .then(function(res){ return res.json(); })",
-    "    .then(function(data){",
-    "      if(data && data.error){ alert(data.error); return; }",
-    "      return loadConversations();",
-    "    })",
-    "    .catch(function(){ alert('Failed to send template'); });",
-    "}",
-    "",
-    "function markResolved(number){",
-    "  fetch('/status',{method:'POST',headers:authHeaders(),body:JSON.stringify({number:number,status:'resolved'})})",
-    "    .then(function(){ return loadConversations(); })",
-    "    .then(function(){ if(activeNumber===number) openConversation(number); });",
-    "}",
-    "",
-    "// Permanent — asks twice, since there is no way to recover the messages.",
-    "function deleteChat(number){",
-    "  var num=number.replace('whatsapp:+','');",
-    "  if(!confirm('Delete the whole conversation with +'+num+'?\\n\\nAll messages will be permanently removed. This cannot be undone.')) return;",
-    "  if(!confirm('Are you sure? This is permanent.')) return;",
-    "  fetch('/delete-chat',{method:'POST',headers:authHeaders(),body:JSON.stringify({number:number})})",
-    "    .then(function(res){ return res.json(); })",
-    "    .then(function(data){",
-    "      if(data && data.error){ alert(data.error); return; }",
-    "      if(activeNumber===number){",
-    "        activeNumber=null;",
-    "        pendingAttachment=null;",
-    "        document.getElementById('chatArea').innerHTML='<div class=\"empty-state\"><p>Select a conversation</p></div>';",
-    "      }",
-    "      return loadConversations();",
-    "    })",
-    "    .catch(function(){ alert('Failed to delete the conversation'); });",
-    "}",
-    "",
-    "function lookupBooking(){",
-    "  var bookingId=prompt('Enter booking ID:');",
-    "  if(!bookingId) return;",
-    "  fetch('/booking/'+encodeURIComponent(bookingId),{headers:authHeaders()})",
-    "    .then(function(res){ return res.json(); })",
-    "    .then(function(data){",
-    "      var msgs=document.getElementById('messages');",
-    "      if(!msgs) return;",
-    "      var card=document.createElement('div');",
-    "      card.className='msg-wrap left';",
-    "      card.innerHTML='<div class=\"booking-card\"><h4>Booking #'+esc(data.id)+'</h4><table><tr><td>Customer</td><td>'+esc(data.customer)+'</td></tr><tr><td>Service</td><td>'+esc(data.service)+'</td></tr><tr><td>Date</td><td>'+esc(data.date)+'</td></tr><tr><td>Status</td><td>'+esc(data.status)+'</td></tr></table></div>';",
-    "      msgs.appendChild(card);",
-    "      msgs.scrollTop=99999;",
-    "    });",
-    "}",
-    "",
-    "function loadConversations(){",
-    "  if(!authToken) return Promise.resolve();",
-    "  return fetch('/conversations',{headers:authHeaders()})",
-    "    .then(function(res){",
-    "      if(res.status===401){ doLogout(); return null; }",
-    "      return res.json();",
-    "    })",
-    "    .then(function(data){",
-    "      if(!data) return;",
-    "      conversations=data;",
-    "      renderList();",
-    "      if(activeNumber && conversations[activeNumber]) openConversation(activeNumber);",
-    "    })",
-    "    .catch(function(err){ console.error('Failed to load:',err); });",
-    "}",
-    "",
-    "if(authToken) showApp();",
-    "// Polling is now just a fallback — SSE delivers updates instantly.",
-    "setInterval(function(){ if(authToken) loadConversations(); }, 30000);",
-    "</script>",
-    "</body>",
-    "</html>"
-  ].join("\n");
-  res.send(html);
+  res.set("Cache-Control", "no-cache");
+  res.set("X-Frame-Options", "DENY");
+  res.sendFile(DASHBOARD_FILE, err => {
+    if (err) {
+      console.error("dashboard.html missing:", err.message);
+      if (!res.headersSent) res.status(500).send("dashboard.html is missing — upload it next to index.js");
+    }
+  });
 });
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log("Glamly webhook running on port " + PORT));
-// v4.0 — bot switch, one-time greeting, loop guard, outgoing file attachments
+// v5.0 — new support dashboard: agent logins, assignment, notes, quick replies, booking lookup
