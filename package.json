@@ -9,6 +9,7 @@
     "cors": "^2.8.5",
     "mysql2": "^3.6.0",
     "jsonwebtoken": "^9.0.0",
-    "cookie-parser": "^1.4.6"
+    "cookie-parser": "^1.4.6",
+    "web-push": "^3.6.7"
   }
 }

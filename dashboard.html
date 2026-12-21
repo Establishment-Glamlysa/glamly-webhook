@@ -6,6 +6,13 @@
 <meta name="robots" content="noindex,nofollow">
 <title>Glamly Support</title>
 <link rel="icon" id="favicon">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Glamly Support">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#FFFFFF">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -134,7 +141,7 @@ button{cursor:pointer;border:none;background:none}
 .chat-head{height:66px;flex-shrink:0;display:flex;align-items:center;gap:12px;padding:0 16px;background:#fff;border-bottom:1px solid var(--line)}
 .chat-title{flex:1;min-width:0}
 .chat-title .nm{font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.chat-title .sub{font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center}
+.chat-title .sub{font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center;overflow:hidden;white-space:nowrap}
 .chat-actions{display:flex;align-items:center;gap:8px}
 .chat-actions .select{height:36px;padding:0 10px;width:auto;min-width:140px;font-size:13px}
 .back-btn{display:none}
@@ -259,6 +266,14 @@ button{cursor:pointer;border:none;background:none}
 .app-list{margin-top:8px;display:flex;flex-direction:column;gap:6px}
 .app-item{border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12.5px}
 
+.bell{position:relative}
+.bell-dot{position:absolute;top:7px;inset-inline-end:7px;width:8px;height:8px;border-radius:50%;background:var(--danger);border:2px solid #fff}
+.steps{padding-inline-start:20px;line-height:1.9;font-size:13.5px}
+.status-line{display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:10px;background:var(--bg);font-size:13px;margin-bottom:14px}
+.status-line.ok{background:var(--ok-soft);color:var(--ok)}
+.status-line.bad{background:var(--warn-soft);color:var(--warn)}
+@supports (padding:max(0px)){ .topbar{padding-top:env(safe-area-inset-top);height:calc(60px + env(safe-area-inset-top))} .composer{padding-bottom:max(10px,env(safe-area-inset-bottom))} }
+
 /* ---------- responsive ---------- */
 @media (max-width:1250px){
   .info-pane{position:fixed;top:60px;bottom:0;inset-inline-end:0;z-index:25;box-shadow:var(--shadow);transform:translateX(0)}
@@ -277,6 +292,16 @@ button{cursor:pointer;border:none;background:none}
   .msg{max-width:85%}
   .info-pane{width:100%;top:0}
   .grid2{grid-template-columns:1fr}
+  .topbar{gap:6px;padding-inline:10px}
+  .topbar .lang-switch,#meName{display:none}
+  .topbar .logo{font-size:15px;letter-spacing:2px}
+  .brand img{width:30px;height:30px}
+  .layout,.chat-pane,#chatView,.chat-head{min-width:0;max-width:100vw}
+  .chat-head{padding:0 8px;gap:8px}
+  .chat-actions{gap:4px;flex-shrink:0}
+  .chat-actions .select{max-width:92px;padding:0 6px}
+  #statusBtn{padding:0 8px;font-size:12px}
+  .composer .hint{display:none}
 }
 </style>
 </head>
@@ -306,6 +331,8 @@ button{cursor:pointer;border:none;background:none}
     <div class="brand"><img data-logo alt="Glamly"><div class="logo">GLAMLY<small data-t="support"></small></div></div>
     <div class="stats" id="stats"></div>
     <div class="spacer"></div>
+    <button class="btn icon ghost bell" id="bellBtn" data-ttl="notifs" aria-label="Notifications">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg><span class="bell-dot" id="bellDot" hidden></span></button>
     <div class="lang-switch" data-langswitch></div>
     <div class="me">
       <button class="me-btn" id="meBtn" aria-haspopup="true"><span class="avatar" id="meAvatar"></span><span id="meName" style="font-weight:500"></span>
@@ -431,7 +458,12 @@ var I18N={
   thanksArL:"رسالة الشكر · عربي",thanksEnL:"رسالة الشكر · English",ratingHint:"العميلة ترد برقم من 1 إلى 5، ويتسجل تلقائياً بدون ما تنفتح المحادثة من جديد.",
   dayNames:["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"],
   fromApp:"من تطبيق قلاملي",customerOff:"ربط حسابات العميلات بالتطبيق غير مفعّل بعد (CUSTOMER_API_URL).",notFoundApp:"ما لقينا حساب بهذا الرقم في التطبيق",
-  useName:"استخدام هذا الاسم",lastRating:"آخر تقييم",awaitingRating:"بانتظار تقييم العميلة",sec:"ث",min:"د",hr:"س",searching:"جاري البحث…",legacy:"ردود قبل التحديث"},
+  useName:"استخدام هذا الاسم",lastRating:"آخر تقييم",awaitingRating:"بانتظار تقييم العميلة",sec:"ث",min:"د",hr:"س",searching:"جاري البحث…",legacy:"ردود قبل التحديث",
+  notifs:"إشعارات الجوال",nOn:"الإشعارات مفعّلة على هذا الجهاز ✓",nOff:"الإشعارات غير مفعّلة على هذا الجهاز",nDenied:"الإشعارات مرفوضة في إعدادات الجهاز. فعّليها من الإعدادات ← الإشعارات ← Glamly Support",
+  nUnsupported:"هذا المتصفح ما يدعم الإشعارات.",nServerOff:"الإشعارات غير متاحة على السيرفر بعد (ينقص web-push في package.json).",
+  nIosTitle:"على الآيفون لازم تفتحين الداشبورد من أيقونة الشاشة الرئيسية:",nIos1:"افتحي الرابط في Safari",nIos2:"اضغطي زر المشاركة ⬆️ ← «إضافة إلى الشاشة الرئيسية»",
+  nIos3:"افتحي Glamly Support من الأيقونة الجديدة وسجّلي دخول",nIos4:"ارجعي هنا واضغطي «تفعيل الإشعارات»",nIosOld:"إذا أضفتيها قبل هذا التحديث، احذفي الأيقونة القديمة وأضيفيها من جديد.",
+  nMode:"وش يوصلني؟",nAll:"كل رسالة جديدة",nMine:"محادثاتي + اللي بدون موظفة",nEnable:"تفعيل الإشعارات",nDisable:"إيقاف",nTest:"إرسال إشعار تجربة",nTestSent:"أرسلنا إشعار تجربة لجوالك",nSaved:"تم تفعيل الإشعارات ✓"},
  en:{supportDash:"Support dashboard",support:"Support",username:"Username",password:"Password",signIn:"Sign in",
   wrongLogin:"Wrong username or password",tooMany:"Too many attempts, try again later",search:"Search",searchPh:"Search name, number or message",
   newChat:"New chat",all:"All",mine:"Mine",unassigned:"Unassigned",pending:"Waiting",agent:"In progress",resolved:"Resolved",bot:"Bot",
@@ -469,7 +501,12 @@ var I18N={
   thanksArL:"Thank-you · Arabic",thanksEnL:"Thank-you · English",ratingHint:"She replies with 1-5 and it's saved automatically without reopening the chat.",
   dayNames:["Sun","Mon","Tue","Wed","Thu","Fri","Sat"],
   fromApp:"From the Glamly app",customerOff:"App account lookup isn't connected yet (CUSTOMER_API_URL).",notFoundApp:"No app account with this number",
-  useName:"Use this name",lastRating:"Last rating",awaitingRating:"Waiting for her rating",sec:"s",min:"m",hr:"h",searching:"Searching…",legacy:"Replies before the update"}
+  useName:"Use this name",lastRating:"Last rating",awaitingRating:"Waiting for her rating",sec:"s",min:"m",hr:"h",searching:"Searching…",legacy:"Replies before the update",
+  notifs:"Phone notifications",nOn:"Notifications are on for this device ✓",nOff:"Notifications are off on this device",nDenied:"Notifications are blocked in the device settings. Turn them on in Settings → Notifications → Glamly Support",
+  nUnsupported:"This browser doesn't support notifications.",nServerOff:"Notifications aren't available on the server yet (web-push missing from package.json).",
+  nIosTitle:"On iPhone, open the dashboard from its Home Screen icon:",nIos1:"Open the link in Safari",nIos2:"Tap Share ⬆️ → “Add to Home Screen”",
+  nIos3:"Open Glamly Support from the new icon and sign in",nIos4:"Come back here and tap “Turn on notifications”",nIosOld:"If you added it before this update, delete the old icon and add it again.",
+  nMode:"Notify me about",nAll:"Every new message",nMine:"My chats + unassigned",nEnable:"Turn on notifications",nDisable:"Turn off",nTest:"Send a test",nTestSent:"Test notification sent to your phone",nSaved:"Notifications turned on ✓"}
 };
 var uiLang=lsGet("glamly_ui_lang")||"ar";
 function t(k,vars){var s=(I18N[uiLang]&&I18N[uiLang][k])||I18N.en[k]||k;if(vars)for(var v in vars)s=s.split("{"+v+"}").join(vars[v]);return s;}
@@ -544,7 +581,7 @@ $("loginForm").addEventListener("submit",function(e){
 function showLogin(){$("app").hidden=true;$("login").hidden=false;$("lgUser").value=lsGet("glamly_user")||"";setTimeout(function(){($("lgUser").value?$("lgPass"):$("lgUser")).focus();},50);}
 function signOut(silent){
   if(es){es.close();es=null;}
-  if(!silent)fetch("/logout",{method:"POST",credentials:"same-origin"}).catch(function(){});
+  if(!silent){disablePush();fetch("/logout",{method:"POST",credentials:"same-origin"}).catch(function(){});}
   token="";lsSet("glamly_token",null);S.me=null;S.active=null;S.msgs={};showLogin();
 }
 
@@ -554,8 +591,7 @@ function boot(){
     renderMe();
     return Promise.all([loadConvs(),loadAgents(),loadQrs(),loadTemplates(),loadSettings()]);
   }).then(function(){
-    renderAll();initSSE();
-    if(window.Notification&&Notification.permission==="default")try{Notification.requestPermission();}catch(e){}
+    renderAll();initSSE();updateBell();openFromHash();
   }).catch(function(e){if(e.message!=="auth")showLogin();});
 }
 
@@ -572,6 +608,7 @@ function agentName(u){if(!u)return "";for(var i=0;i<S.agents.length;i++)if(S.age
 function checkNotify(){
   var total=0;S.convs.forEach(function(c){total+=c.unread||0;});
   document.title=(total?"("+total+") ":"")+"Glamly Support";
+  try{if(navigator.setAppBadge){if(total)navigator.setAppBadge(total);else navigator.clearAppBadge();}}catch(e){}
   if(S.lastUnread>=0&&total>S.lastUnread){
     beep();
     if(window.Notification&&Notification.permission==="granted"&&document.hidden){try{new Notification("Glamly Support",{body:t("newMessage")});}catch(e){}}
@@ -607,15 +644,17 @@ function renderMe(){
 function renderMenu(){
   var h='<div class="who">'+esc(t("signedInAs"))+'<b>'+esc(S.me.name)+'</b></div><hr>'+
     '<button data-act="stats">📊 '+esc(t("reports"))+'</button>'+
+    '<button data-act="notifs">🔔 '+esc(t("notifs"))+'</button>'+
     '<button data-act="replies">⚡ '+esc(t("manageReplies"))+'</button>';
   if(S.me.role==="admin")h+='<button data-act="agents">👥 '+esc(t("manageAgents"))+'</button><button data-act="settings">⚙️ '+esc(t("settings"))+'</button>';
+  h+='<button data-act="lang">🌐 '+(uiLang==="ar"?"English":"العربية")+'</button>';
   h+='<hr><button data-act="logout" style="color:var(--danger)">↩ '+esc(t("logout"))+'</button>';
   $("meMenu").innerHTML=h;
 }
 $("meBtn").addEventListener("click",function(e){e.stopPropagation();var m=$("meMenu");if(m.hidden){renderMenu();m.hidden=false;}else m.hidden=true;});
 document.addEventListener("click",function(e){if(!e.target.closest(".me"))$("meMenu").hidden=true;});
 $("meMenu").addEventListener("click",function(e){var b=e.target.closest("[data-act]");if(!b)return;$("meMenu").hidden=true;
-  var a=b.getAttribute("data-act");if(a==="logout")signOut();else if(a==="agents")openAgents();else if(a==="replies")openRepliesManager();else if(a==="stats")openStats();else if(a==="settings")openSettings();});
+  var a=b.getAttribute("data-act");if(a==="lang"){uiLang=uiLang==="ar"?"en":"ar";lsSet("glamly_ui_lang",uiLang);applyLang();return;}if(a==="logout")signOut();else if(a==="agents")openAgents();else if(a==="replies")openRepliesManager();else if(a==="stats")openStats();else if(a==="notifs")openNotifs();else if(a==="settings")openSettings();});
 
 function counts(){
   var c={all:0,mine:0,unassigned:0,pending:0,agent:0,resolved:0,unread:0,late:0};
@@ -1107,6 +1146,69 @@ function openSettings(){
         .catch(function(err){btn.disabled=false;toast(err.message||t("failed"),true);});
     });
   });
+}
+
+/* ================= phone notifications ================= */
+var swReg=null;
+var isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
+var isStandalone=window.matchMedia&&window.matchMedia("(display-mode: standalone)").matches||navigator.standalone===true;
+var pushSupported="serviceWorker" in navigator&&"PushManager" in window&&"Notification" in window;
+if("serviceWorker" in navigator){
+  navigator.serviceWorker.register("/sw.js",{scope:"/"}).then(function(r){swReg=r;updateBell();}).catch(function(){});
+  navigator.serviceWorker.addEventListener("message",function(e){if(e.data&&e.data.type==="open-chat"&&e.data.phone&&S.me){openWhenReady(e.data.phone);}});
+}
+function openWhenReady(phone){if(conv(phone))openChat(phone);else loadConvs().then(function(){renderAll();if(conv(phone))openChat(phone);});}
+function openFromHash(){var m=location.hash.match(/chat=([^&]+)/);if(m){var ph=decodeURIComponent(m[1]);history.replaceState(null,"",location.pathname);openWhenReady(ph);}}
+function b64ToBytes(b){var p="=".repeat((4-b.length%4)%4),s=atob((b+p).replace(/-/g,"+").replace(/_/g,"/")),o=new Uint8Array(s.length);for(var i=0;i<s.length;i++)o[i]=s.charCodeAt(i);return o;}
+function getSub(){if(!swReg||!pushSupported)return Promise.resolve(null);return swReg.pushManager.getSubscription().catch(function(){return null;});}
+function updateBell(){
+  getSub().then(function(sub){
+    var on=!!sub&&window.Notification&&Notification.permission==="granted";
+    $("bellBtn").classList.toggle("primary",on);
+    $("bellDot").hidden=on||!(pushSupported||isIOS);
+  });
+}
+$("bellBtn").addEventListener("click",function(){openNotifs();});
+function openNotifs(){
+  getSub().then(function(sub){
+    var h="",foot="",perm=window.Notification?Notification.permission:"unsupported";
+    var mode=lsGet("glamly_push_mode")||"all";
+    if(isIOS&&!isStandalone){
+      h='<p style="font-weight:600;margin-bottom:8px">'+esc(t("nIosTitle"))+'</p><ol class="steps"><li>'+esc(t("nIos1"))+'</li><li>'+esc(t("nIos2"))+'</li><li>'+esc(t("nIos3"))+'</li><li>'+esc(t("nIos4"))+'</li></ol><p class="note" style="margin-top:10px">'+esc(t("nIosOld"))+'</p>';
+      modal(t("notifs"),h);return;
+    }
+    if(!pushSupported){modal(t("notifs"),'<p class="note">'+esc(t("nUnsupported"))+'</p>');return;}
+    var on=!!sub&&perm==="granted";
+    h='<div class="status-line '+(on?"ok":(perm==="denied"?"bad":""))+'">'+esc(on?t("nOn"):(perm==="denied"?t("nDenied"):t("nOff")))+'</div>'+
+      '<div class="field"><label class="label">'+esc(t("nMode"))+'</label><select class="select" id="pushMode"><option value="all"'+(mode==="all"?" selected":"")+'>'+esc(t("nAll"))+'</option><option value="mine"'+(mode==="mine"?" selected":"")+'>'+esc(t("nMine"))+'</option></select></div>';
+    foot=on?'<button class="btn" id="pOff">'+esc(t("nDisable"))+'</button><button class="btn" id="pTest">'+esc(t("nTest"))+'</button><button class="btn primary" id="pOn">'+esc(t("save"))+'</button>'
+      :'<button class="btn" data-x>'+esc(t("cancel"))+'</button><button class="btn primary" id="pOn"'+(perm==="denied"?" disabled":"")+'>🔔 '+esc(t("nEnable"))+'</button>';
+    modal(t("notifs"),h,foot,function(bg){
+      bg.querySelector("#pOn").addEventListener("click",function(){var btn=this;btn.disabled=true;enablePush($("pushMode").value).then(function(){toast(t("nSaved"));closeModal();updateBell();}).catch(function(err){btn.disabled=false;toast(err.message||t("failed"),true);updateBell();});});
+      var off=bg.querySelector("#pOff");if(off)off.addEventListener("click",function(){disablePush().then(function(){closeModal();updateBell();});});
+      var ts=bg.querySelector("#pTest");if(ts)ts.addEventListener("click",function(){api("/push/test",{body:{}}).then(function(){toast(t("nTestSent"));}).catch(function(err){toast(err.message||t("failed"),true);});});
+    });
+  });
+}
+function enablePush(mode){
+  // Must run straight from the tap: iOS only asks for permission inside a user gesture.
+  return Notification.requestPermission().then(function(p){
+    if(p!=="granted")throw new Error(t("nDenied"));
+    return api("/push/key");
+  }).then(function(k){
+    if(!k.enabled||!k.publicKey)throw new Error(t("nServerOff"));
+    var reg=swReg?Promise.resolve(swReg):navigator.serviceWorker.ready;
+    return reg.then(function(r){swReg=r;return r.pushManager.getSubscription().then(function(old){
+      return old||r.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64ToBytes(k.publicKey)});});});
+  }).then(function(sub){
+    lsSet("glamly_push_mode",mode);
+    return api("/push/subscribe",{body:{subscription:sub.toJSON(),mode:mode}});
+  });
+}
+function disablePush(){
+  var tk=token; // keep it: sign-out clears the token before this finishes
+  return getSub().then(function(sub){if(!sub)return;var ep=sub.endpoint;return sub.unsubscribe().then(function(){
+    return fetch("/push/unsubscribe",{method:"POST",headers:{"Authorization":"Bearer "+tk,"Content-Type":"application/json"},body:JSON.stringify({endpoint:ep}),credentials:"same-origin"});});}).catch(function(){});
 }
 
 /* ================= render all ================= */
