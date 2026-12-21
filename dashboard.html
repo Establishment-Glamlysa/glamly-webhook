@@ -266,6 +266,20 @@ button{cursor:pointer;border:none;background:none}
 .app-list{margin-top:8px;display:flex;flex-direction:column;gap:6px}
 .app-item{border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12.5px}
 
+.pill.cat-complaint{background:var(--danger-soft);color:var(--danger);border-color:#F1C9C4}
+.pill.cat-booking{background:#EEF4FF;color:#3961C4;border-color:#D6E2FA}
+.pill.cat-payment{background:var(--warn-soft);color:var(--warn);border-color:#F6DCC0}
+.pill.cat-inquiry{background:var(--brand-soft);color:var(--brand);border-color:var(--brand-soft-2)}
+.pill.cat-salon{background:var(--ok-soft);color:var(--ok);border-color:#BFE6D6}
+.pill.cat-gift{background:var(--gold-soft);color:var(--gold);border-color:#F1E2BE}
+.pill.urgent{background:var(--danger);color:#fff;border-color:var(--danger)}
+.conv.urgent::after{content:"";position:absolute;inset-block:8px;inset-inline-end:0;width:3px;border-radius:3px;background:var(--danger)}
+.ai-sum{font-size:12px;color:var(--ink-2);margin-top:3px;unicode-bidi:plaintext;text-align:start;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai-sum b{color:var(--brand);font-weight:500}
+.cat-filter{height:30px;border:1px solid var(--line-2);border-radius:999px;padding:0 10px;font-size:12px;background:#fff;color:var(--ink-2)}
+.route-row{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.route-row span{width:150px;font-size:13px}
+.route-row .select{flex:1;height:34px;padding:0 10px}
 .bell{position:relative}
 .bell-dot{position:absolute;top:7px;inset-inline-end:7px;width:8px;height:8px;border-radius:50%;background:var(--danger);border:2px solid #fff}
 .steps{padding-inline-start:20px;line-height:1.9;font-size:13.5px}
@@ -463,7 +477,12 @@ var I18N={
   nUnsupported:"هذا المتصفح ما يدعم الإشعارات.",nServerOff:"الإشعارات غير متاحة على السيرفر بعد (ينقص web-push في package.json).",
   nIosTitle:"على الآيفون لازم تفتحين الداشبورد من أيقونة الشاشة الرئيسية:",nIos1:"افتحي الرابط في Safari",nIos2:"اضغطي زر المشاركة ⬆️ ← «إضافة إلى الشاشة الرئيسية»",
   nIos3:"افتحي Glamly Support من الأيقونة الجديدة وسجّلي دخول",nIos4:"ارجعي هنا واضغطي «تفعيل الإشعارات»",nIosOld:"إذا أضفتيها قبل هذا التحديث، احذفي الأيقونة القديمة وأضيفيها من جديد.",
-  nMode:"وش يوصلني؟",nAll:"كل رسالة جديدة",nMine:"محادثاتي + اللي بدون موظفة",nEnable:"تفعيل الإشعارات",nDisable:"إيقاف",nTest:"إرسال إشعار تجربة",nTestSent:"أرسلنا إشعار تجربة لجوالك",nSaved:"تم تفعيل الإشعارات ✓"},
+  nMode:"وش يوصلني؟",nAll:"كل رسالة جديدة",nMine:"محادثاتي + اللي بدون موظفة",nEnable:"تفعيل الإشعارات",nDisable:"إيقاف",nTest:"إرسال إشعار تجربة",nTestSent:"أرسلنا إشعار تجربة لجوالك",nSaved:"تم تفعيل الإشعارات ✓",
+  c_complaint:"شكوى",c_booking:"حجز",c_payment:"دفع واسترداد",c_inquiry:"استفسار",c_salon:"صالون",c_gift:"هدية",c_other:"أخرى",c_none:"بدون تصنيف",
+  urgent:"عاجلة",allTypes:"كل الأنواع",aiT:"التصنيف",aiAuto:"🤖 تصنيف تلقائي",aiManual:"✋ صنّفتوه يدوياً",backToAi:"رجّعيه للتصنيف التلقائي",priority:"الأولوية",normalP:"عادية",
+  aiSettings:"التصنيف الذكي (AI)",aiOn:"صنّفي المحادثات تلقائياً بالذكاء الاصطناعي",aiNoKey:"غير مفعّل: أضيفي ANTHROPIC_API_KEY في Railway ← Variables.",aiKeyOk:"المفتاح موجود ✓",
+  aiHint:"يقرأ آخر رسائل المحادثة بعد كل رسالة جديدة من العميلة ويحط النوع والأولوية وملخص. ما يرسل أي شي للعميلة.",routing:"تعيين تلقائي حسب النوع",noRoute:"بدون تعيين",
+  byCategory:"أنواع المحادثات",aiPending:"…"},
  en:{supportDash:"Support dashboard",support:"Support",username:"Username",password:"Password",signIn:"Sign in",
   wrongLogin:"Wrong username or password",tooMany:"Too many attempts, try again later",search:"Search",searchPh:"Search name, number or message",
   newChat:"New chat",all:"All",mine:"Mine",unassigned:"Unassigned",pending:"Waiting",agent:"In progress",resolved:"Resolved",bot:"Bot",
@@ -506,7 +525,12 @@ var I18N={
   nUnsupported:"This browser doesn't support notifications.",nServerOff:"Notifications aren't available on the server yet (web-push missing from package.json).",
   nIosTitle:"On iPhone, open the dashboard from its Home Screen icon:",nIos1:"Open the link in Safari",nIos2:"Tap Share ⬆️ → “Add to Home Screen”",
   nIos3:"Open Glamly Support from the new icon and sign in",nIos4:"Come back here and tap “Turn on notifications”",nIosOld:"If you added it before this update, delete the old icon and add it again.",
-  nMode:"Notify me about",nAll:"Every new message",nMine:"My chats + unassigned",nEnable:"Turn on notifications",nDisable:"Turn off",nTest:"Send a test",nTestSent:"Test notification sent to your phone",nSaved:"Notifications turned on ✓"}
+  nMode:"Notify me about",nAll:"Every new message",nMine:"My chats + unassigned",nEnable:"Turn on notifications",nDisable:"Turn off",nTest:"Send a test",nTestSent:"Test notification sent to your phone",nSaved:"Notifications turned on ✓",
+  c_complaint:"Complaint",c_booking:"Booking",c_payment:"Payment & refund",c_inquiry:"Question",c_salon:"Salon",c_gift:"Gift",c_other:"Other",c_none:"Unlabeled",
+  urgent:"Urgent",allTypes:"All types",aiT:"Category",aiAuto:"🤖 Labeled by AI",aiManual:"✋ Set by hand",backToAi:"Hand back to AI",priority:"Priority",normalP:"Normal",
+  aiSettings:"Smart triage (AI)",aiOn:"Label chats automatically with AI",aiNoKey:"Off: add ANTHROPIC_API_KEY in Railway → Variables.",aiKeyOk:"Key found ✓",
+  aiHint:"After each new customer message it reads the recent chat and sets type, priority and a summary. Nothing is sent to the customer.",routing:"Auto-assign by type",noRoute:"Don't assign",
+  byCategory:"Chat types",aiPending:"…"}
 };
 var uiLang=lsGet("glamly_ui_lang")||"ar";
 function t(k,vars){var s=(I18N[uiLang]&&I18N[uiLang][k])||I18N.en[k]||k;if(vars)for(var v in vars)s=s.split("{"+v+"}").join(vars[v]);return s;}
@@ -530,6 +554,9 @@ function listTime(d){d=new Date(d);var n=new Date();if(sameDay(d,n))return fmtTi
   if(diff<7)return d.toLocaleDateString(uiLang==="ar"?"ar-SA-u-nu-latn":"en-GB",{weekday:"short"});
   return d.toLocaleDateString(uiLang==="ar"?"ar-SA-u-nu-latn-ca-gregory":"en-GB",{day:"numeric",month:"numeric"});}
 function fmtDur(s){if(s==null)return "—";s=Math.max(0,Math.round(s));if(s<60)return s+" "+t("sec");var m=Math.round(s/60);if(m<60)return m+" "+t("min");var h=Math.floor(m/60);m=m%60;return h+" "+t("hr")+(m?" "+m+" "+t("min"):"");}
+var CATS=["complaint","booking","payment","inquiry","salon","gift","other"];
+var CAT_ICON={complaint:"🔴",booking:"📅",payment:"💳",inquiry:"❓",salon:"💼",gift:"🎁",other:"💬"};
+function catPill(c){if(!c.category)return "";var hi=c.priority==="high";return '<span class="pill cat-'+esc(c.category)+'">'+CAT_ICON[c.category]+" "+esc(t("c_"+c.category))+'</span>'+(hi?'<span class="pill urgent">'+esc(t("urgent"))+'</span>':"");}
 function sla(){return ((S.settings&&S.settings.slaMinutes)||(S.me&&S.me.slaMinutes)||15)*60;}
 function waitingSecs(c){return c.secsWaiting==null?null:c.secsWaiting+Math.floor((Date.now()-S.loadedAt)/1000);}
 function isLate(c){var w=waitingSecs(c);return c.status==="pending"&&w!=null&&w>=sla();}
@@ -550,7 +577,7 @@ function api(path,opts){
 
 /* ================= state ================= */
 var S={me:null,convs:[],active:null,msgs:{},agents:[],qrs:[],templates:[],filter:lsGet("glamly_filter")||"all",search:"",
-  drafts:{},attachment:null,hits:{},settings:null,statsDays:7,appCache:{},info:lsGet("glamly_info")==="1",lastUnread:-1,loadedAt:Date.now(),qrLang:null,qrSel:0};
+  drafts:{},attachment:null,hits:{},catFilter:"",settings:null,statsDays:7,appCache:{},info:lsGet("glamly_info")==="1",lastUnread:-1,loadedAt:Date.now(),qrLang:null,qrSel:0};
 
 /* ================= language ================= */
 function applyLang(){
@@ -673,8 +700,11 @@ function renderStats(){
 var TABS=["all","mine","unassigned","late","pending","agent","resolved"];
 function renderTabs(){
   var c=counts();
-  $("tabs").innerHTML=TABS.map(function(k){return '<button class="tab'+(S.filter===k?" on":"")+'" data-tab="'+k+'">'+esc(t(k))+(k!=="all"&&k!=="resolved"&&!(k==="late"&&!c.late)?' <span class="n">'+c[k]+'</span>':"")+'</button>';}).join("");
+  var cc={};S.convs.forEach(function(x){if(x.category)cc[x.category]=(cc[x.category]||0)+1;});
+  var catSel=(S.me&&S.me.ai)||Object.keys(cc).length?'<select class="cat-filter" id="catFilter"><option value="">'+esc(t("allTypes"))+'</option>'+CATS.map(function(k){return '<option value="'+k+'"'+(S.catFilter===k?" selected":"")+'>'+CAT_ICON[k]+" "+esc(t("c_"+k))+(cc[k]?" ("+cc[k]+")":"")+'</option>';}).join("")+'</select>':"";
+  $("tabs").innerHTML=catSel+TABS.map(function(k){return '<button class="tab'+(S.filter===k?" on":"")+'" data-tab="'+k+'">'+esc(t(k))+(k!=="all"&&k!=="resolved"&&!(k==="late"&&!c.late)?' <span class="n">'+c[k]+'</span>':"")+'</button>';}).join("");
 }
+$("tabs").addEventListener("change",function(e){if(e.target.id==="catFilter"){S.catFilter=e.target.value;renderList();}});
 $("tabs").addEventListener("click",function(e){var b=e.target.closest("[data-tab]");if(!b)return;S.filter=b.getAttribute("data-tab");lsSet("glamly_filter",S.filter);renderTabs();renderList();});
 $("search").addEventListener("input",debounce(function(){
   var raw=$("search").value.trim();S.search=raw.toLowerCase();S.hits={};renderList();
@@ -701,6 +731,7 @@ function renderList(){
     if(f==="unassigned"&&(c.assignedTo||c.status==="resolved"))return false;
     if((f==="pending"||f==="agent"||f==="resolved")&&c.status!==f)return false;
     if(f==="late"&&!isLate(c))return false;
+    if(S.catFilter&&c.category!==S.catFilter)return false;
     if(q){var hay=(c.name+" "+digitsOf(c.phone)+" "+c.lastMessage+" "+c.tags+" "+c.notes).toLowerCase();if(hay.indexOf(q)===-1&&hay.indexOf(digitsOf(q)||"\u0000")===-1&&!S.hits[c.phone])return false;}
     return true;
   });
@@ -711,11 +742,11 @@ function renderList(){
     var late=isLate(c)?'<span class="pill late">⏱ '+esc(t("lateFor",{t:fmtDur(waitingSecs(c))}))+'</span>':"";
     var rate=c.awaitingRating?'<span class="pill rate">☆ '+esc(t("awaitingRating"))+'</span>':(c.lastRating&&c.status==="resolved"?'<span class="pill rate">'+"★".repeat(c.lastRating)+'</span>':"");
     var hit=(q&&S.hits[c.phone])?'<div class="hit">🔎 '+esc(S.hits[c.phone].snippet)+'</div>':"";
-    return '<div class="conv'+(c.phone===S.active?" on":"")+(c.unread?" unread":"")+(isLate(c)?" late":"")+'" data-phone="'+esc(c.phone)+'">'+
+    return '<div class="conv'+(c.phone===S.active?" on":"")+(c.unread?" unread":"")+(isLate(c)?" late":"")+(c.priority==="high"&&c.status!=="resolved"?" urgent":"")+'" data-phone="'+esc(c.phone)+'">'+
       '<span class="avatar lg">'+esc(initials(c.name,c.phone))+'</span>'+
       '<div class="conv-body"><div class="conv-top"><span class="conv-name'+(c.name?"":" ltr")+'">'+esc(displayName(c))+'</span><span class="conv-time">'+esc(listTime(c.lastTime))+'</span></div>'+
-      '<div class="conv-top"><div class="conv-prev" style="flex:1">'+esc(previewText(c))+'</div>'+(c.unread?'<span class="unread-dot">'+c.unread+'</span>':"")+'</div>'+hit+
-      '<div class="conv-meta"><span class="pill '+esc(c.status)+'">'+esc(t(c.status))+'</span>'+late+who+rate+tags+'</div></div></div>';
+      '<div class="conv-top"><div class="conv-prev" style="flex:1">'+esc(previewText(c))+'</div>'+(c.unread?'<span class="unread-dot">'+c.unread+'</span>':"")+'</div>'+hit+(c.summary&&!hit?'<div class="ai-sum"><b>🤖</b> '+esc(c.summary)+'</div>':"")+
+      '<div class="conv-meta"><span class="pill '+esc(c.status)+'">'+esc(t(c.status))+'</span>'+catPill(c)+late+who+rate+tags+'</div></div></div>';
   }).join("");
 }
 $("convList").addEventListener("click",function(e){var el=e.target.closest("[data-phone]");if(el)openChat(el.getAttribute("data-phone"));});
@@ -749,7 +780,7 @@ function renderChatHead(){
   var c=conv(S.active);if(!c)return;
   $("chAvatar").textContent=initials(c.name,c.phone);
   $("chName").textContent=displayName(c);$("chName").className="nm"+(c.name?"":" ltr");
-  $("chSub").innerHTML='<span class="ltr">'+esc(c.name?phoneOf(c.phone):"")+'</span><span class="pill '+esc(c.status)+'">'+esc(t(c.status))+'</span><span>'+(c.lang==="en"?"EN":"AR")+'</span>';
+  $("chSub").innerHTML='<span class="ltr">'+esc(c.name?phoneOf(c.phone):"")+'</span><span class="pill '+esc(c.status)+'">'+esc(t(c.status))+'</span>'+catPill(c)+'<span>'+(c.lang==="en"?"EN":"AR")+'</span>';
   var opts='<option value="">'+esc(t("nobody"))+'</option>'+S.agents.filter(function(a){return a.active||a.username===c.assignedTo;}).map(function(a){
     return '<option value="'+esc(a.username)+'"'+(a.username===c.assignedTo?" selected":"")+'>'+esc(a.name)+(a.username===S.me.username?" ("+esc(t("you"))+")":"")+'</option>';}).join("");
   $("assignSel").innerHTML=opts;
@@ -809,6 +840,11 @@ function renderInfo(force){
     '<div class="kv"><span>'+esc(t("assignTo"))+'</span><span>'+esc(c.assignedTo?agentName(c.assignedTo):t("nobody"))+'</span></div>'+
     (c.lastRating?'<div class="kv"><span>'+esc(t("lastRating"))+'</span><span class="stars">'+"★".repeat(c.lastRating)+"☆".repeat(5-c.lastRating)+'</span></div>':"")+
     (c.awaitingRating?'<div class="kv"><span></span><span class="pill rate">'+esc(t("awaitingRating"))+'</span></div>':"")+'</div></div>'+
+    '<div class="info-sec"><h4>'+esc(t("aiT"))+'</h4>'+
+      (c.summary?'<div style="font-size:13px;line-height:1.6;margin-bottom:10px;unicode-bidi:plaintext">🤖 '+esc(c.summary)+'</div>':"")+
+      '<div class="grid2" style="grid-template-columns:1fr 1fr"><select class="select" id="catSel"><option value="">'+esc(t("c_none"))+'</option>'+CATS.map(function(k){return '<option value="'+k+'"'+(c.category===k?" selected":"")+'>'+CAT_ICON[k]+" "+esc(t("c_"+k))+'</option>';}).join("")+'</select>'+
+      '<select class="select" id="priSel"><option value="normal"'+(c.priority!=="high"?" selected":"")+'>'+esc(t("normalP"))+'</option><option value="high"'+(c.priority==="high"?" selected":"")+'>🔴 '+esc(t("urgent"))+'</option></select></div>'+
+      '<div class="note" style="margin-top:8px">'+esc(c.categoryLocked?t("aiManual"):(c.category?t("aiAuto"):""))+(c.categoryLocked&&S.me.ai?' · <a href="#" id="backAi" style="color:var(--brand)">'+esc(t("backToAi"))+'</a>':"")+'</div></div>'+
     '<div class="info-sec"><h4>'+esc(t("fromApp"))+'</h4><div id="appBox">'+(S.me.customerLookup?'<div class="note">…</div>':'<div class="note">'+esc(t("customerOff"))+'</div>')+'</div></div>'+
     '<div class="info-sec"><h4>'+esc(t("customerInfo"))+'</h4>'+
     '<div class="field"><label class="label">'+esc(t("name"))+'</label><input class="input" id="inName" maxlength="100" value="'+esc(c.name)+'" placeholder="'+esc(t("namePh"))+'"></div>'+
@@ -845,6 +881,12 @@ function loadAppCustomer(c){
     .catch(function(err){draw({error:err.message||t("failed")});});
 }
 $("infoPane").addEventListener("input",function(e){if(e.target.id==="inName"||e.target.id==="inTags"||e.target.id==="inNotes"){infoDirty=true;var s=$("savedMark");if(s)s.textContent="";}});
+$("infoPane").addEventListener("change",function(e){
+  if(e.target.id!=="catSel"&&e.target.id!=="priSel")return;
+  var c=conv(S.active);if(!c)return;var cat=$("catSel").value,pri=$("priSel").value;if(!cat)return;
+  c.category=cat;c.priority=pri;c.categoryLocked=true;renderList();renderChatHead();renderInfo(true);
+  api("/conversations/category",{body:{number:c.phone,category:cat,priority:pri}}).catch(function(err){toast(err.message||t("failed"),true);refresh();});
+});
 $("infoPane").addEventListener("keydown",function(e){if(e.target.id==="bkId"&&e.key==="Enter"){e.preventDefault();lookupBooking();}});
 $("infoPane").addEventListener("click",function(e){
   if(e.target.closest("[data-close-info]")){S.info=false;lsSet("glamly_info","0");renderInfo(true);renderChatHead();return;}
@@ -855,6 +897,8 @@ $("infoPane").addEventListener("click",function(e){
       infoDirty=false;renderInfo(true);renderChatHead();renderList();var s=$("savedMark");if(s)s.textContent="✓ "+t("saved");})
       .catch(function(err){toast(err.message||t("failed"),true);}).then(function(){var b=$("saveInfo");if(b)b.disabled=false;});return;}
   if(e.target.id==="bkGo"){lookupBooking();return;}
+  if(e.target.id==="backAi"){e.preventDefault();var cx=conv(S.active);if(!cx)return;cx.categoryLocked=false;renderInfo(true);
+    api("/conversations/category",{body:{number:cx.phone,category:"auto"}}).then(function(){toast("🤖 "+t("aiPending"));}).catch(function(err){toast(err.message||t("failed"),true);});return;}
   if(e.target.closest("#delChat")){var c2=conv(S.active);if(!c2)return;
     confirmBox(t("confirmDelete",{p:phoneOf(c2.phone)}),t("del"),function(){
       api("/delete-chat",{body:{number:c2.phone}}).then(function(){S.convs=S.convs.filter(function(x){return x.phone!==c2.phone;});delete S.msgs[c2.phone];closeChat();renderTabs();renderStats();})
@@ -1110,6 +1154,12 @@ function openStats(days){
       h+='<div class="chart-card"><h5>'+esc(t("ratingDist"))+'</h5>'+[5,4,3,2,1].map(function(r){var n=T.ratingDist[r-1];
         return '<div class="hbar"><span class="lab">'+r+' ★</span><span class="track"><span class="fill" style="display:block;width:'+Math.round(n/rmax*100)+'%"></span></span><span class="n">'+n+'</span></div>';}).join("")+'</div>';
     }
+    if(d.categories&&d.categories.some(function(x){return x.category!=="none";})){
+      var cmax=Math.max.apply(null,d.categories.map(function(x){return x.chats;}).concat([1]));
+      h+='<div class="chart-card"><h5>'+esc(t("byCategory"))+'</h5>'+d.categories.map(function(x){
+        var lab=x.category==="none"?t("c_none"):(CAT_ICON[x.category]||"")+" "+t("c_"+x.category);
+        return '<div class="hbar"><span class="lab" style="width:130px">'+esc(lab)+'</span><span class="track"><span class="fill" style="display:block;background:var(--brand);width:'+Math.round(x.chats/cmax*100)+'%"></span></span><span class="n" style="width:70px">'+x.chats+(x.high?' · 🔴'+x.high:"")+'</span></div>';}).join("")+'</div>';
+    }
     h+='<div class="chart-card"><h5>'+esc(t("byAgent"))+'</h5>'+(d.agents.length?'<div style="overflow-x:auto"><table class="tbl"><thead><tr><th>'+esc(t("agentCol"))+'</th><th>'+esc(t("chatsCol"))+'</th><th>'+esc(t("repliesCol"))+'</th><th>'+esc(t("resolvedCol"))+'</th><th>'+esc(t("respCol"))+'</th><th>'+esc(t("ratingCol"))+'</th></tr></thead><tbody>'+
       d.agents.map(function(a){return '<tr><td><b>'+esc(a.name||t("legacy"))+'</b></td><td>'+a.chats+'</td><td>'+a.replies+'</td><td>'+a.resolved+'</td><td>'+esc(fmtDur(a.avgFirstResponse))+'</td><td>'+(a.ratingAvg!=null?'<span class="stars">★</span> '+a.ratingAvg+' <span class="note">('+a.ratingCount+')</span>':"—")+'</td></tr>';}).join("")+
       '</tbody></table></div>':'<div class="note">'+esc(t("noData"))+'</div>')+'</div>';
@@ -1130,6 +1180,13 @@ function openSettings(){
       '<div class="field"><label class="label">'+esc(t("toT"))+'</label><input class="input ltr" type="time" id="stClose" value="'+esc(st.hoursClose)+'"></div></div>'+
       '<div class="field"><label class="label">'+esc(t("workDays"))+'</label><div class="days" id="stDays">'+dn.map(function(n,i){return '<label><input type="checkbox" value="'+i+'"'+((st.hoursDays||[]).indexOf(i)!==-1?" checked":"")+'>'+esc(n)+'</label>';}).join("")+'</div></div>'+
       ta("stAwayAr",t("awayArL"),st.awayAr)+ta("stAwayEn",t("awayEnL"),st.awayEn)+'<div class="note">'+esc(t("phHint"))+'</div></div>'+
+    '<div class="set-sec"><h4>🤖 '+esc(t("aiSettings"))+'</h4>'+
+      '<div class="status-line '+(st.aiConfigured?"ok":"bad")+'">'+esc(st.aiConfigured?t("aiKeyOk"):t("aiNoKey"))+'</div>'+
+      '<label class="check"><input type="checkbox" id="stAi"'+(st.aiEnabled!==false?" checked":"")+'>'+esc(t("aiOn"))+'</label>'+
+      '<div class="label" style="margin-top:6px">'+esc(t("routing"))+'</div>'+CATS.map(function(k){var cur=(st.aiRouting||{})[k]||"";
+        return '<div class="route-row"><span>'+CAT_ICON[k]+" "+esc(t("c_"+k))+'</span><select class="select" data-route="'+k+'"><option value="">'+esc(t("noRoute"))+'</option>'+
+          S.agents.filter(function(a){return a.active;}).map(function(a){return '<option value="'+esc(a.username)+'"'+(cur===a.username?" selected":"")+'>'+esc(a.name)+'</option>';}).join("")+'</select></div>';}).join("")+
+      '<div class="note">'+esc(t("aiHint"))+'</div></div>'+
     '<div class="set-sec"><h4>★ '+esc(t("ratingT"))+'</h4>'+
       '<label class="check"><input type="checkbox" id="stRating"'+(st.ratingEnabled?" checked":"")+'>'+esc(t("ratingOn"))+'</label>'+
       ta("stAskAr",t("askArL"),st.ratingAskAr)+ta("stAskEn",t("askEnL"),st.ratingAskEn)+
@@ -1140,7 +1197,8 @@ function openSettings(){
       var days=[].slice.call(bg.querySelectorAll("#stDays input:checked")).map(function(i){return Number(i.value);});
       var payload={slaMinutes:Number($("stSla").value),hoursEnabled:$("stHours").checked,hoursOpen:$("stOpen").value,hoursClose:$("stClose").value,hoursDays:days,
         awayAr:$("stAwayAr").value,awayEn:$("stAwayEn").value,ratingEnabled:$("stRating").checked,
-        ratingAskAr:$("stAskAr").value,ratingAskEn:$("stAskEn").value,ratingThanksAr:$("stThxAr").value,ratingThanksEn:$("stThxEn").value};
+        ratingAskAr:$("stAskAr").value,ratingAskEn:$("stAskEn").value,ratingThanksAr:$("stThxAr").value,ratingThanksEn:$("stThxEn").value,aiEnabled:$("stAi").checked,aiRouting:{}};
+      [].slice.call(bg.querySelectorAll("[data-route]")).forEach(function(sel){if(sel.value)payload.aiRouting[sel.getAttribute("data-route")]=sel.value;});
       this.disabled=true;var btn=this;
       api("/settings",{body:payload}).then(function(x){S.settings=x;closeModal();toast(t("saved"));renderStats();renderTabs();renderList();})
         .catch(function(err){btn.disabled=false;toast(err.message||t("failed"),true);});
